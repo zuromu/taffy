@@ -4,8 +4,7 @@
 //! "stacking axis") by placing each one into the shortest run of tracks it can span.
 //! Shares the explicit-grid, track-sizing and item-positioning machinery of [`super::compute_grid_layout`].
 //!
-//! Current limitations: no dense packing (§4.3), no stacking-axis alignment other than start (§6.3/§6.4), no baselines
-//! (§6.5) and no detailed layout info.
+//! Current limitations: no stacking-axis baselines (§6.5) and no detailed layout info.
 use super::alignment::{align_and_position_item, align_tracks};
 use super::explicit_grid::{AutoRepeatStrategy, compute_explicit_grid_size_in_axis, initialize_grid_tracks};
 use super::placement::ItemPlacement;
@@ -25,8 +24,9 @@ use crate::tree::{
 use crate::util::sys::{GridTrackVec, Vec, f32_max, f32_min};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{
-    BoxGenerationMode, BoxSizing, CoreStyle, GridContainerStyle, GridItemStyle, LayoutGridContainer, LengthPercentage,
-    MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, RequestedAxis, style_helpers::*,
+    AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety, BoxGenerationMode, BoxSizing, CoreStyle,
+    GridContainerStyle, GridItemStyle, LayoutGridContainer, LengthPercentage, MaxTrackSizingFunction,
+    MinTrackSizingFunction, Overflow, RequestedAxis, style_helpers::*,
 };
 
 /// Where an item ended up in the grid axis and the stacking axis
@@ -40,6 +40,9 @@ struct LanePlacement {
     position: f32,
     /// Stacking-axis size of the item's margin box (floored at zero)
     outer_size: f32,
+    /// Free space after the item's margin box and gutter, up to the next item in every spanned track or the content
+    /// box end: the stacking-axis alignment container minus the alignment subject (spec §6.4). Infinite until known.
+    alignment_space: f32,
 }
 
 /// The abstract axis corresponding to an absolute axis (horizontal writing mode)
@@ -96,55 +99,90 @@ fn set_item_grid_axis_lines(
     }
 }
 
-/// Per-track stacking-axis placement state (spec §4.3, §4.4).
+/// A skipped space in a track and the item placed directly before it, which may align into it (spec §6.4)
+#[derive(Clone, Copy)]
+struct Opening {
+    /// Stacking-axis range of the skipped space
+    range: Line<f32>,
+    /// Index of the item placed directly before the space, if it was placed by normal placement or backfilling
+    item_above: Option<usize>,
+}
+
+/// Outcome of carving a backfilled item out of a track's openings
+enum OccupyOutcome {
+    /// Carved out of a bounded skipped space; carries the item above it and the end of any remaining space below
+    Skipped { item_above: Option<usize>, below_end: Option<f32> },
+    /// Carved out of the track's open end; carries the item placed before it
+    OpenEnd { item_above: Option<usize> },
+}
+
+/// Per-track stacking-axis placement state (spec §4.3, §4.4, §6.4).
 ///
-/// The track's open end begins at `running_position`. When `dense` packing is on, bounded skipped
-/// spaces left behind earlier placements are recorded in `skipped` in stacking-axis order.
+/// The track's open end begins at `running_position`, with `last_item` holding the last item placed
+/// before the open end. When `dense` packing is on, bounded skipped spaces left behind earlier
+/// placements are recorded in `skipped` in stacking-axis order.
 struct TrackState {
     /// Start of the open end of the track (the track's running position)
     running_position: f32,
+    /// The item placed last in the track before the open end (may align into the space after it)
+    last_item: Option<usize>,
     /// Bounded skipped spaces, in stacking-axis order (populated only when `dense` packing is on)
-    skipped: Vec<Line<f32>>,
+    skipped: Vec<Opening>,
 }
 
 impl TrackState {
     /// All openings of the track, the unbounded open end last
     fn skipped_and_open_end(&self) -> impl Iterator<Item = Line<f32>> + '_ {
-        self.skipped.iter().copied().chain(core::iter::once(Line { start: self.running_position, end: f32::INFINITY }))
+        self.skipped
+            .iter()
+            .map(|opening| opening.range)
+            .chain(core::iter::once(Line { start: self.running_position, end: f32::INFINITY }))
     }
 
     /// Record the skipped space between the track's running position and `position` (if any) when `dense` is on,
-    /// and advance the track's running position
-    fn place(&mut self, position: f32, new_running_position: f32, dense: bool) {
+    /// advance the track's running position, and return the previous item placed at the open end
+    fn place(&mut self, position: f32, new_running_position: f32, item: usize, dense: bool) -> Option<usize> {
+        let previous = self.last_item;
         if dense && self.running_position < position {
-            self.skipped.push(Line { start: self.running_position, end: position });
+            self.skipped
+                .push(Opening { range: Line { start: self.running_position, end: position }, item_above: previous });
         }
         self.running_position = new_running_position;
+        self.last_item = Some(item);
+        previous
     }
 
-    /// Carve the range `start..start + extent` out of the opening that contains it (bounded skipped space or open end)
-    fn occupy(&mut self, start: f32, extent: f32) {
+    /// Carve the range `start..start + extent` of `item` out of the opening that contains it (skipped space or open end)
+    fn occupy(&mut self, start: f32, extent: f32, item: usize) -> OccupyOutcome {
         let end = start + extent;
-        match self.skipped.iter().position(|opening| opening.start <= start && end <= opening.end) {
+        match self.skipped.iter().position(|opening| opening.range.start <= start && end <= opening.range.end) {
             Some(index) => {
                 let opening = self.skipped[index];
-                if opening.start < start {
-                    self.skipped[index].end = start;
-                    if end < opening.end {
-                        self.skipped.insert(index + 1, Line { start: end, end: opening.end });
+                let below_end = (end < opening.range.end).then_some(opening.range.end);
+                if opening.range.start < start {
+                    self.skipped[index].range.end = start;
+                    if let Some(below_end) = below_end {
+                        let range = Line { start: end, end: below_end };
+                        self.skipped.insert(index + 1, Opening { range, item_above: Some(item) });
                     }
-                } else if end < opening.end {
-                    self.skipped[index].start = end;
+                } else if below_end.is_some() {
+                    self.skipped[index].range.start = end;
+                    self.skipped[index].item_above = Some(item);
                 } else {
                     self.skipped.remove(index);
                 }
+                OccupyOutcome::Skipped { item_above: opening.item_above, below_end }
             }
             None => {
+                let previous = self.last_item;
                 debug_assert!(self.running_position <= start);
                 if self.running_position < start {
-                    self.skipped.push(Line { start: self.running_position, end: start });
+                    let range = Line { start: self.running_position, end: start };
+                    self.skipped.push(Opening { range, item_above: previous });
                 }
                 self.running_position = end;
+                self.last_item = Some(item);
+                OccupyOutcome::OpenEnd { item_above: previous }
             }
         }
     }
@@ -212,6 +250,20 @@ fn find_dense_placement(
                 && (position < normal_position || (position == normal_position && start < normal_start))
         },
     )
+}
+
+/// An item placed at `position` bounds the stacking-axis alignment container of the item placed before it
+fn close_alignment_space(
+    lane_placements: &mut [LanePlacement],
+    previous: Option<usize>,
+    position: f32,
+    stacking_gap: f32,
+) {
+    if let Some(previous) = previous {
+        let previous = &mut lane_placements[previous];
+        let space = position - stacking_gap - (previous.position + previous.outer_size);
+        previous.alignment_space = f32_min(previous.alignment_space, space);
+    }
 }
 
 /// The largest grid-axis size contributions (margins included) of the auto-placed items sharing a span.
@@ -789,11 +841,14 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     let stacking_gap =
         stacking_gap_style.resolve_or_zero(inner_node_size.get(s_axis), |val, basis| tree.calc(val, basis));
     let mut track_states: Vec<TrackState> = Vec::with_capacity(track_count);
-    track_states.resize_with(track_count, || TrackState { running_position: 0.0, skipped: Vec::new() });
+    track_states.resize_with(track_count, || TrackState { running_position: 0.0, last_item: None, skipped: Vec::new() });
     let mut cursor: usize = 0;
     let mut stacking_range_end: f32 = 0.0;
     let mut lane_placements: Vec<LanePlacement> = Vec::with_capacity(items.len());
-    lane_placements.resize(items.len(), LanePlacement { start_track: 0, span: 0, position: 0.0, outer_size: 0.0 });
+    lane_placements.resize(
+        items.len(),
+        LanePlacement { start_track: 0, span: 0, position: 0.0, outer_size: 0.0, alignment_space: f32::INFINITY },
+    );
     // Items are placed in document order (the definite-first order of `items` only serves track sizing)
     let mut document_order: Vec<usize> = (0..items.len()).collect();
     document_order.sort_unstable_by_key(|&index| items[index].source_order);
@@ -858,14 +913,24 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         } else {
             None
         };
+        let mut alignment_space = f32::INFINITY;
         match backfill {
             Some((dense_start, dense_position)) => {
                 if dense_start != start_track {
                     set_item_grid_axis_lines(item, grid_axis, g_counts, dense_start, span);
                 }
-                track_states[dense_start..dense_start + span]
-                    .iter_mut()
-                    .for_each(|track| track.occupy(dense_position, extent));
+                for track in &mut track_states[dense_start..dense_start + span] {
+                    match track.occupy(dense_position, extent, index) {
+                        OccupyOutcome::Skipped { item_above, below_end } => {
+                            close_alignment_space(&mut lane_placements, item_above, dense_position, stacking_gap);
+                            let space = below_end.map_or(0.0, |end| end - stacking_gap - (dense_position + outer_size));
+                            alignment_space = f32_min(alignment_space, space);
+                        }
+                        OccupyOutcome::OpenEnd { item_above } => {
+                            close_alignment_space(&mut lane_placements, item_above, dense_position, stacking_gap);
+                        }
+                    }
+                }
                 start_track = dense_start;
                 position = dense_position;
             }
@@ -874,15 +939,15 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     cursor = start_track + span;
                 }
                 let new_position = position + extent;
-                track_states[start_track..start_track + span]
-                    .iter_mut()
-                    .for_each(|track| track.place(position, new_position, dense));
+                for track in &mut track_states[start_track..start_track + span] {
+                    let previous = track.place(position, new_position, index, dense);
+                    close_alignment_space(&mut lane_placements, previous, position, stacking_gap);
+                }
             }
         }
         stacking_range_end = f32_max(stacking_range_end, position + outer_size);
-        lane_placements[index] = LanePlacement { start_track, span, position, outer_size };
+        lane_placements[index] = LanePlacement { start_track, span, position, outer_size, alignment_space };
     }
-    drop(track_states);
 
     // 8. The container's stacking-axis size (spec §5: the stacking range when indefinite)
     let s_border_box = resolved_style_size
@@ -898,6 +963,26 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     }
     let s_content_box = f32_max(0.0, s_border_box - axis_sum(content_box_inset, stacking_axis));
     inner_node_size.set(s_axis, Some(s_content_box));
+    // The last item in each track may align into the space up to the content box end (spec §6.4)
+    for item_index in track_states.into_iter().filter_map(|track| track.last_item) {
+        let lane = &mut lane_placements[item_index];
+        lane.alignment_space = f32_min(lane.alignment_space, s_content_box - (lane.position + lane.outer_size));
+    }
+    // Content distribution moves the stacking range as a whole (spec §6.3)
+    let s_free_space = s_content_box - stacking_range_end;
+    let s_free_space =
+        if s_align_content.safety == AlignmentSafety::Safe { f32_max(0.0, s_free_space) } else { s_free_space };
+    let s_content_offset = match s_align_content.keyword {
+        AlignContentKeyword::Center | AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly => {
+            s_free_space / 2.0
+        }
+        AlignContentKeyword::End | AlignContentKeyword::FlexEnd => s_free_space,
+        AlignContentKeyword::Normal
+        | AlignContentKeyword::Start
+        | AlignContentKeyword::FlexStart
+        | AlignContentKeyword::Stretch
+        | AlignContentKeyword::SpaceBetween => 0.0,
+    };
 
     // 9. Align the grid-axis tracks and position the items
     let inline_size_without_scrollbar = f32_max(container_border_box.width - padding_border_size.width, 0.0);
@@ -928,9 +1013,11 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     // edge is `width - border.right - padding.right`.
     let stacking_reversed = stacking_axis == AbsoluteAxis::Horizontal && direction.is_rtl();
     let stacking_origin = match stacking_axis {
-        AbsoluteAxis::Vertical => border.top + padding.top,
-        AbsoluteAxis::Horizontal if stacking_reversed => container_border_box.width - border.right - padding.right,
-        AbsoluteAxis::Horizontal => border.left + padding.left,
+        AbsoluteAxis::Vertical => border.top + padding.top + s_content_offset,
+        AbsoluteAxis::Horizontal if stacking_reversed => {
+            container_border_box.width - border.right - padding.right - s_content_offset
+        }
+        AbsoluteAxis::Horizontal => border.left + padding.left + s_content_offset,
     };
 
     let padding_box_inset = border
@@ -951,7 +1038,17 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let mut item_overflow_rect = Rect::ZERO;
     let mut oof_candidates = OofCandidates::new();
-    let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items };
+    // `normal` self-alignment behaves as `start` in the stacking axis (spec §6.4), not as `stretch`
+    let s_align_items = match stacking_axis {
+        AbsoluteAxis::Horizontal => justify_items,
+        AbsoluteAxis::Vertical => align_items,
+    };
+    let s_align_items =
+        if s_align_items.keyword == AlignItemsKeyword::Normal { AlignItems::START } else { s_align_items };
+    let container_alignment_styles = match stacking_axis {
+        AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: s_align_items, vertical: align_items },
+        AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: justify_items, vertical: s_align_items },
+    };
     for (order, &index) in document_order.iter().enumerate() {
         let item = &mut items[index];
         let lane = &lane_placements[index];
@@ -962,10 +1059,12 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         } else {
             Line { start: g_tracks[start_index + 1].offset, end: g_tracks[end_index].offset }
         };
+        // The stacking-axis alignment container is the item's margin box plus the free space after it (spec §6.4)
+        let s_extent = lane.outer_size + f32_max(0.0, lane.alignment_space);
         let s_area = if stacking_reversed {
-            Line { start: stacking_origin - lane.position - lane.outer_size, end: stacking_origin - lane.position }
+            Line { start: stacking_origin - lane.position - s_extent, end: stacking_origin - lane.position }
         } else {
-            Line { start: stacking_origin + lane.position, end: stacking_origin + lane.position + lane.outer_size }
+            Line { start: stacking_origin + lane.position, end: stacking_origin + lane.position + s_extent }
         };
         // The item's containing block is its grid area in the grid axis and the container's content box in the stacking axis
         let mut containing_block_size = Size::ZERO;
