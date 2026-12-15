@@ -2,9 +2,14 @@
 
 ## Unreleased
 
-### Added
+### Grid Lanes (#1270, #1474, #1272, #1274)
 
-- Initial support for CSS Grid Level 3 [Grid Lanes](https://drafts.csswg.org/css-grid-3/) behind the new `grid_lanes` feature (#1270, #1474). `Display::GridLanes` lays items out in a waterfall along the stacking axis of a container whose tracks are defined in the other axis (`GridLanesDirection`; `Style::grid_lanes_direction` / `GridContainerStyle::grid_lanes_direction()`), with the auto-placement tie threshold set by `FitTolerance` (`Style::fit_tolerance` / `GridContainerStyle::fit_tolerance()`, a `#[repr(transparent)]` wrapper around `LengthPercentage` with `FitTolerance::INFINITE`). The new trait getters have default implementations. Auto-placed items contribute to intrinsic grid-axis track sizes through the spec's virtual-item optimization (#1272). Containers whose `grid_auto_flow` is dense backfill items into skipped spaces (#1274). Stacking-axis alignment and absolutely positioned children follow in later releases
+Initial support for CSS Grid Level 3 [Grid Lanes](https://drafts.csswg.org/css-grid-3/) (`display: grid-lanes`) behind the new `grid_lanes` feature.
+
+- Style API: `Display::GridLanes`, `GridLanesDirection` (`Style::grid_lanes_direction`) and `FitTolerance` (`Style::fit_tolerance`). The new `GridContainerStyle` getters have default implementations.
+- Waterfall layout of items along the stacking axis.
+- Auto-placed items contribute to intrinsically sized grid-axis tracks.
+- `dense` packing (`grid-auto-flow: dense`) backfills skipped spaces.
 
 ### Fixed
 
