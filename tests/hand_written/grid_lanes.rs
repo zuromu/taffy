@@ -1,5 +1,7 @@
 use taffy::prelude::*;
-use taffy::{DetailedLayoutInfo, Direction, GridPlacement, GridTemplateArea, GridTemplateAreas, Overflow, Point};
+use taffy::{
+    AbsoluteAxis, DetailedLayoutInfo, Direction, GridPlacement, GridTemplateArea, GridTemplateAreas, Overflow, Point,
+};
 
 /// `repeat(auto-fit, ...)` collapses empty tracks per CSS Grid 3 §2.5.1 and skips collapsed tracks during placement.
 #[test]
@@ -652,10 +654,10 @@ fn abspos_stacking_axis_lines_resolve_to_full_padding_box() {
     assert_eq!(tree.layout(static_r2).unwrap().size, Size { width: 20.0, height: 20.0 });
 }
 
-/// `DetailedGridInfo` must represent the stacking axis as trackless (`"none"` in `getComputedStyle`)
-/// in both column and row directions, and `item_grid_area` must not panic.
+/// `DetailedLayoutInfo::GridLanes` must expose tracks only in the grid axis (`"none"` in
+/// `getComputedStyle` for the stacking axis) in both column and row directions.
 #[test]
-fn detailed_grid_info_stacking_axis_is_trackless() {
+fn detailed_grid_lanes_info_exposes_only_grid_axis_tracks() {
     let mut tree: TaffyTree<()> = TaffyTree::new();
     let item =
         tree.new_leaf(Style { size: Size { width: length(20.0), height: length(30.0) }, ..Style::DEFAULT }).unwrap();
@@ -672,14 +674,14 @@ fn detailed_grid_info_stacking_axis_is_trackless() {
         .unwrap();
     tree.compute_layout(col_root, Size::MAX_CONTENT).unwrap();
     match tree.detailed_layout_info(col_root) {
-        DetailedLayoutInfo::Grid(info) => {
+        DetailedLayoutInfo::GridLanes(info) => {
+            assert_eq!(info.grid_axis, AbsoluteAxis::Horizontal);
+            assert!(info.rows().is_none());
+            assert!(info.columns().is_some());
             assert_eq!(info.grid_template_columns(1.0), "40px 40px");
             assert_eq!(info.grid_template_rows(1.0), "none");
-            assert!(info.rows.positions.is_empty());
-            assert_eq!(info.rows.empty_axis_line, None);
-            assert_eq!(info.item_grid_area(0), None);
         }
-        other => panic!("expected DetailedLayoutInfo::Grid, got {other:?}"),
+        other => panic!("expected DetailedLayoutInfo::GridLanes, got {other:?}"),
     }
 
     let row_item =
@@ -698,20 +700,20 @@ fn detailed_grid_info_stacking_axis_is_trackless() {
         .unwrap();
     tree.compute_layout(row_root, Size::MAX_CONTENT).unwrap();
     match tree.detailed_layout_info(row_root) {
-        DetailedLayoutInfo::Grid(info) => {
+        DetailedLayoutInfo::GridLanes(info) => {
+            assert_eq!(info.grid_axis, AbsoluteAxis::Vertical);
+            assert!(info.rows().is_some());
+            assert!(info.columns().is_none());
             assert_eq!(info.grid_template_rows(1.0), "40px 40px");
             assert_eq!(info.grid_template_columns(1.0), "none");
-            assert!(info.columns.positions.is_empty());
-            assert_eq!(info.columns.empty_axis_line, None);
-            assert_eq!(info.item_grid_area(0), None);
         }
-        other => panic!("expected DetailedLayoutInfo::Grid, got {other:?}"),
+        other => panic!("expected DetailedLayoutInfo::GridLanes, got {other:?}"),
     }
 }
 
-/// `DetailedGridInfo::items` must be recorded in document order, not definite-first internal order.
+/// `DetailedGridLanesInfo::items` must be recorded in document order, not definite-first internal order.
 #[test]
-fn detailed_grid_info_items_preserve_document_order() {
+fn detailed_grid_lanes_info_items_preserve_document_order() {
     let mut tree: TaffyTree<()> = TaffyTree::new();
     // Auto item appears first in document order and lands in column 1 (lines 1..2).
     let auto_item =
@@ -737,11 +739,11 @@ fn detailed_grid_info_items_preserve_document_order() {
         .unwrap();
     tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
     match tree.detailed_layout_info(root) {
-        DetailedLayoutInfo::Grid(info) => {
+        DetailedLayoutInfo::GridLanes(info) => {
             assert_eq!(info.items.len(), 2);
-            assert_eq!((info.items[0].column_start, info.items[0].column_end), (1, 2));
-            assert_eq!((info.items[1].column_start, info.items[1].column_end), (2, 3));
+            assert_eq!((info.items[0].start, info.items[0].end), (1, 2));
+            assert_eq!((info.items[1].start, info.items[1].end), (2, 3));
         }
-        other => panic!("expected DetailedLayoutInfo::Grid, got {other:?}"),
+        other => panic!("expected DetailedLayoutInfo::GridLanes, got {other:?}"),
     }
 }
