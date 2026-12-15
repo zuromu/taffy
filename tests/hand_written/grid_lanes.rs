@@ -305,3 +305,101 @@ fn row_auto_tracks_resolve_percentage_padding_and_margin() {
     assert_eq!(tree.layout(root).unwrap().size, Size { width: 200.0, height: 60.0 });
     assert_eq!(tree.layout(child).unwrap().size, Size { width: 50.0, height: 40.0 });
 }
+
+/// Dense multi-span backfill overlapping a skipped space in one track and the open end of an
+/// adjacent track must advance that open-end track's running position so later items do not overlap.
+#[test]
+fn dense_multi_span_backfill_updates_open_end_running_position() {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let item1 = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(1), end: auto() },
+            size: Size { width: auto(), height: length(60.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let item2 = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(2), end: auto() },
+            size: Size { width: auto(), height: length(20.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let item3 = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(1), end: span(2) },
+            size: Size { width: auto(), height: length(20.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Backfills into track 2's skipped space (20..60) + track 3's open end (0..inf) at y=20..50.
+    let item4 = tree
+        .new_leaf(Style {
+            grid_column: Line { start: auto(), end: span(2) },
+            size: Size { width: auto(), height: length(30.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Must not overlap item4 at y=20..50 in track 3.
+    let item5 = tree.new_leaf(Style { size: Size { width: auto(), height: length(30.0) }, ..Style::DEFAULT }).unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                grid_auto_flow: GridAutoFlow::RowDense,
+                size: Size { width: length(150.0), height: auto() },
+                grid_template_columns: vec![length(50.0), length(50.0), length(50.0)],
+                fit_tolerance: length(0.0),
+                ..Style::DEFAULT
+            },
+            &[item1, item2, item3, item4, item5],
+        )
+        .unwrap();
+    tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    assert_eq!(tree.layout(item4).unwrap().location, Point { x: 50.0, y: 20.0 });
+    assert_eq!(tree.layout(item5).unwrap().location, Point { x: 100.0, y: 50.0 });
+}
+
+/// Regression test matching WPT `column-dense-packing-multi-span-012`: dense backfill across open
+/// tracks splits them and updates running positions for subsequent definite and auto items.
+#[test]
+fn dense_multi_span_open_track_split_wpt_012() {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let mut leaf = |h: f32, w: Dimension, col: Line<GridPlacement>| {
+        tree.new_leaf(Style { grid_column: col, size: Size { width: w, height: length(h) }, ..Style::DEFAULT }).unwrap()
+    };
+    let i1 = leaf(30.0, auto(), Line { start: line(1), end: auto() });
+    let i2 = leaf(15.0, auto(), Line { start: line(1), end: span(2) });
+    let i3 = leaf(30.0, auto(), Line { start: line(1), end: auto() });
+    let i4 = leaf(15.0, auto(), Line { start: line(1), end: span(2) });
+    let i5 = leaf(15.0, auto(), Line { start: auto(), end: span(2) });
+    let i6 = leaf(15.0, auto(), Line { start: auto(), end: span(2) });
+    let i7 = leaf(90.0, auto(), Line { start: line(3), end: auto() });
+    let i8 = leaf(10.0, auto(), Line { start: line(2), end: span(2) });
+    let i9 = leaf(15.0, length(50.0), Line { start: auto(), end: span(2) });
+    let i10 = leaf(30.0, length(100.0), Line::AUTO);
+    let i11 = leaf(10.0, auto(), Line::AUTO);
+    let i12 = leaf(15.0, auto(), Line::AUTO);
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                grid_auto_flow: GridAutoFlow::RowDense,
+                size: Size { width: length(150.0), height: auto() },
+                grid_template_columns: vec![length(50.0), length(50.0), length(50.0)],
+                fit_tolerance: length(0.0),
+                ..Style::DEFAULT
+            },
+            &[i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12],
+        )
+        .unwrap();
+    tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    assert_eq!(tree.layout(i5).unwrap().location, Point { x: 50.0, y: 0.0 });
+    assert_eq!(tree.layout(i6).unwrap().location, Point { x: 50.0, y: 15.0 });
+    assert_eq!(tree.layout(i7).unwrap().location, Point { x: 100.0, y: 30.0 });
+    assert_eq!(tree.layout(i8).unwrap().location, Point { x: 50.0, y: 120.0 });
+    assert_eq!(tree.layout(i9).unwrap().location, Point { x: 0.0, y: 90.0 });
+    assert_eq!(tree.layout(i10).unwrap().location, Point { x: 50.0, y: 45.0 });
+    assert_eq!(tree.layout(i11).unwrap().location, Point { x: 0.0, y: 105.0 });
+    assert_eq!(tree.layout(i12).unwrap().location, Point { x: 50.0, y: 105.0 });
+}
