@@ -24,9 +24,9 @@ use crate::tree::{
 use crate::util::sys::{GridTrackVec, Vec, f32_max, f32_min};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{
-    AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety, BoxGenerationMode, BoxSizing, CoreStyle,
-    GridContainerStyle, GridItemStyle, LayoutGridContainer, LengthPercentage, MaxTrackSizingFunction,
-    MinTrackSizingFunction, Overflow, RequestedAxis, style_helpers::*,
+    AlignContentKeyword, AlignmentSafety, BoxGenerationMode, BoxSizing, CoreStyle, GridContainerStyle, GridItemStyle,
+    LayoutGridContainer, LengthPercentage, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow, RequestedAxis,
+    style_helpers::*,
 };
 
 /// Where an item ended up in the grid axis and the stacking axis
@@ -110,10 +110,18 @@ struct Opening {
 
 /// Outcome of carving a backfilled item out of a track's openings
 enum OccupyOutcome {
-    /// Carved out of a bounded skipped space; carries the item above it and the end of any remaining space below
-    Skipped { item_above: Option<usize>, below_end: Option<f32> },
-    /// Carved out of the track's open end; carries the item placed before it
-    OpenEnd { item_above: Option<usize> },
+    /// Carved out of a bounded skipped space
+    Skipped {
+        /// Item placed directly before the skipped space, if any
+        item_above: Option<usize>,
+        /// End of any remaining skipped space below the carved range (`None` if filled flush)
+        below_end: Option<f32>,
+    },
+    /// Carved out of the track's open end
+    OpenEnd {
+        /// Item placed directly before the open end, if any
+        item_above: Option<usize>,
+    },
 }
 
 /// Per-track stacking-axis placement state (spec §4.3, §4.4, §6.4).
@@ -841,7 +849,11 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     let stacking_gap =
         stacking_gap_style.resolve_or_zero(inner_node_size.get(s_axis), |val, basis| tree.calc(val, basis));
     let mut track_states: Vec<TrackState> = Vec::with_capacity(track_count);
-    track_states.resize_with(track_count, || TrackState { running_position: 0.0, last_item: None, skipped: Vec::new() });
+    track_states.resize_with(track_count, || TrackState {
+        running_position: 0.0,
+        last_item: None,
+        skipped: Vec::new(),
+    });
     let mut cursor: usize = 0;
     let mut stacking_range_end: f32 = 0.0;
     let mut lane_placements: Vec<LanePlacement> = Vec::with_capacity(items.len());
@@ -1038,16 +1050,11 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let mut item_overflow_rect = Rect::ZERO;
     let mut oof_candidates = OofCandidates::new();
+    let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items };
     // `normal` self-alignment behaves as `start` in the stacking axis (spec §6.4), not as `stretch`
-    let s_align_items = match stacking_axis {
-        AbsoluteAxis::Horizontal => justify_items,
-        AbsoluteAxis::Vertical => align_items,
-    };
-    let s_align_items =
-        if s_align_items.keyword == AlignItemsKeyword::Normal { AlignItems::START } else { s_align_items };
-    let container_alignment_styles = match stacking_axis {
-        AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: s_align_items, vertical: align_items },
-        AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: justify_items, vertical: s_align_items },
+    let normal_as_start = InBothAbsAxis {
+        horizontal: stacking_axis == AbsoluteAxis::Horizontal,
+        vertical: stacking_axis == AbsoluteAxis::Vertical,
     };
     for (order, &index) in document_order.iter().enumerate() {
         let item = &mut items[index];
@@ -1086,7 +1093,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             grid_area,
             containing_block_size,
             container_alignment_styles,
-            InBothAbsAxis { horizontal: false, vertical: false },
+            normal_as_start,
             item.baseline_shim,
             direction,
             #[cfg(feature = "content_size")]

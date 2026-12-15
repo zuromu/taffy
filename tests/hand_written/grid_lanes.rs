@@ -403,3 +403,154 @@ fn dense_multi_span_open_track_split_wpt_012() {
     assert_eq!(tree.layout(i11).unwrap().location, Point { x: 0.0, y: 105.0 });
     assert_eq!(tree.layout(i12).unwrap().location, Point { x: 50.0, y: 105.0 });
 }
+
+/// Explicit `align-self: normal` / `justify-self: normal` on a child in the stacking axis must
+/// behave as `start` rather than `stretch`, even when the container sets `stretch`.
+#[test]
+fn explicit_normal_self_alignment_does_not_stretch_in_stacking_axis() {
+    // Column direction (vertical stacking axis): align-items: stretch, child align-self: normal.
+    let mut tree: TaffyTree<f32> = TaffyTree::new();
+    let child = tree
+        .new_leaf_with_context(
+            Style {
+                align_self: Some(AlignSelf::NORMAL),
+                size: Size { width: auto(), height: auto() },
+                ..Style::DEFAULT
+            },
+            20.0,
+        )
+        .unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                size: Size { width: length(100.0), height: length(200.0) },
+                grid_template_columns: vec![length(100.0)],
+                align_items: AlignItems::STRETCH,
+                fit_tolerance: length(0.0),
+                ..Style::DEFAULT
+            },
+            &[child],
+        )
+        .unwrap();
+    tree.compute_layout_with_measure(root, Size::MAX_CONTENT, |inputs, _node_id, node_context, _style| {
+        let intrinsic = node_context.copied().unwrap_or(0.0);
+        taffy::LayoutOutput::from_outer_size(Size {
+            width: inputs.known_dimensions.width.unwrap_or(intrinsic),
+            height: inputs.known_dimensions.height.unwrap_or(intrinsic),
+        })
+    })
+    .unwrap();
+    assert_eq!(tree.layout(child).unwrap().size, Size { width: 100.0, height: 20.0 });
+
+    // Row direction (horizontal stacking axis): justify-items: stretch, child justify-self: normal.
+    let mut tree: TaffyTree<f32> = TaffyTree::new();
+    let child = tree
+        .new_leaf_with_context(
+            Style {
+                justify_self: Some(AlignSelf::NORMAL),
+                size: Size { width: auto(), height: auto() },
+                ..Style::DEFAULT
+            },
+            20.0,
+        )
+        .unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                grid_lanes_direction: GridLanesDirection::Row,
+                size: Size { width: length(200.0), height: length(100.0) },
+                grid_template_rows: vec![length(100.0)],
+                justify_items: AlignItems::STRETCH,
+                fit_tolerance: length(0.0),
+                ..Style::DEFAULT
+            },
+            &[child],
+        )
+        .unwrap();
+    tree.compute_layout_with_measure(root, Size::MAX_CONTENT, |inputs, _node_id, node_context, _style| {
+        let intrinsic = node_context.copied().unwrap_or(0.0);
+        taffy::LayoutOutput::from_outer_size(Size {
+            width: inputs.known_dimensions.width.unwrap_or(intrinsic),
+            height: inputs.known_dimensions.height.unwrap_or(intrinsic),
+        })
+    })
+    .unwrap();
+    assert_eq!(tree.layout(child).unwrap().size, Size { width: 20.0, height: 100.0 });
+}
+
+/// When a multi-span dense item backfills into an open-end track leaving a skipped space after an
+/// earlier item, a later item backfilled into that skipped space must bound the earlier item's
+/// stacking-axis alignment space so `align-items: end` does not overlap it.
+#[test]
+fn dense_open_end_skipped_space_preserves_item_above_alignment_space() {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    // Track 1: 0..100
+    let t1_tall = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(1), end: auto() },
+            size: Size { width: auto(), height: length(100.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Track 2: 0..40
+    let t2_top = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(2), end: auto() },
+            size: Size { width: auto(), height: length(40.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Track 3: 0..10 (its alignment space must later be bounded by `t3_backfill` at y=10..30!)
+    let t3_top = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(3), end: auto() },
+            size: Size { width: auto(), height: length(10.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Spans 1..=2 at y=100..120, leaving skipped space 40..100 in track 2.
+    let span12 = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(1), end: span(2) },
+            size: Size { width: auto(), height: length(20.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Auto span 2: backfills track 2 (skipped 40..100) + track 3 (open end 10..inf) at y=40..70.
+    // Leaves skipped space 10..40 in track 3 directly below `t3_top`.
+    let backfill23 = tree
+        .new_leaf(Style {
+            grid_column: Line { start: auto(), end: span(2) },
+            size: Size { width: auto(), height: length(30.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    // Auto span 1: backfills track 3's skipped space 10..40 at y=10..30.
+    // `t3_top` must stay at y=0..10 rather than aligning to y=30 over `t3_backfill`.
+    let t3_backfill =
+        tree.new_leaf(Style { size: Size { width: auto(), height: length(20.0) }, ..Style::DEFAULT }).unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                grid_auto_flow: GridAutoFlow::RowDense,
+                align_items: AlignItems::END,
+                size: Size { width: length(150.0), height: length(120.0) },
+                grid_template_columns: vec![length(50.0), length(50.0), length(50.0)],
+                fit_tolerance: length(0.0),
+                ..Style::DEFAULT
+            },
+            &[t1_tall, t2_top, t3_top, span12, backfill23, t3_backfill],
+        )
+        .unwrap();
+    tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    // `backfill23` (h=30) placed at y=40..70 has 30px alignment space up to `span12` (y=100), so
+    // `align-items: end` aligns it to y=70..100.
+    assert_eq!(tree.layout(backfill23).unwrap().location, Point { x: 50.0, y: 70.0 });
+    // `t3_top` (h=10) had its alignment space closed by `t3_backfill` at y=10, so it stays at y=0.
+    assert_eq!(tree.layout(t3_top).unwrap().location, Point { x: 100.0, y: 0.0 });
+    // `t3_backfill` (h=20) placed at y=10..30 aligns to the end of 10..40 -> y=20..40.
+    assert_eq!(tree.layout(t3_backfill).unwrap().location, Point { x: 100.0, y: 20.0 });
+}
