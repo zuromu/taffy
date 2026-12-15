@@ -4,7 +4,7 @@
 //! "stacking axis") by placing each one into the shortest run of tracks it can span.
 //! Shares the explicit-grid, track-sizing and item-positioning machinery of [`super::compute_grid_layout`].
 //!
-//! Current limitations: no stacking-axis baselines (§6.5).
+//! Current limitation: no stacking-axis baselines.
 use super::alignment::{align_and_position_item, align_tracks};
 use super::explicit_grid::{AutoRepeatStrategy, compute_explicit_grid_size_in_axis, initialize_grid_tracks};
 use super::placement::ItemPlacement;
@@ -63,11 +63,8 @@ pub struct DetailedGridLanesItemInfo {
 impl DetailedGridLanesItemInfo {
     /// Construct from a placed [`GridItem`] and the container's grid axis
     #[inline(always)]
-    fn from_grid_item(grid_item: &GridItem, grid_axis: AbsoluteAxis) -> Self {
-        let indexes = match grid_axis {
-            AbsoluteAxis::Horizontal => grid_item.column_indexes,
-            AbsoluteAxis::Vertical => grid_item.row_indexes,
-        };
+    fn from_grid_item(grid_item: &GridItem, grid_axis: AbstractAxis) -> Self {
+        let indexes = grid_item.placement_indexes(grid_axis);
         Self { start: indexes.start / 2 + 1, end: indexes.end / 2 + 1 }
     }
 }
@@ -124,7 +121,7 @@ impl<S: CheapCloneStr> DetailedGridLanesInfo<S> {
     }
 
     /// Resolve the physical grid area for an absolutely positioned box from its grid placement
-    /// (css-grid-3 §8).
+    /// (<https://drafts.csswg.org/css-grid-3/#abspos>).
     ///
     /// Placements in [`Self::grid_axis`] resolve against [`Self::tracks`]; placements in the
     /// trackless stacking axis always resolve to the container's full padding box.
@@ -174,27 +171,10 @@ struct LanePlacement {
     position: f32,
     /// Stacking-axis size of the item's margin box (floored at zero)
     outer_size: f32,
-    /// Free space after the item's margin box and gutter, up to the next item in every spanned track or the content
-    /// box end: the stacking-axis alignment container minus the alignment subject (spec §6.4). Infinite until known.
+    /// Free space after the item's margin box and gutter, up to the next item in every spanned track or the
+    /// content box end: the stacking-axis alignment container minus the alignment subject
+    /// (<https://drafts.csswg.org/css-grid-3/#stacking-self-alignment>). Infinite until known.
     alignment_space: f32,
-}
-
-/// The abstract axis corresponding to an absolute axis (horizontal writing mode)
-#[inline(always)]
-fn abstract_axis(axis: AbsoluteAxis) -> AbstractAxis {
-    match axis {
-        AbsoluteAxis::Horizontal => AbstractAxis::Inline,
-        AbsoluteAxis::Vertical => AbstractAxis::Block,
-    }
-}
-
-/// Sum of the two edges of a rect in the given axis
-#[inline(always)]
-fn axis_sum(rect: Rect<f32>, axis: AbsoluteAxis) -> f32 {
-    match axis {
-        AbsoluteAxis::Horizontal => rect.horizontal_axis_sum(),
-        AbsoluteAxis::Vertical => rect.vertical_axis_sum(),
-    }
 }
 
 /// Largest running position among the tracks `start..start + span`
@@ -204,36 +184,37 @@ fn max_running_position(tracks: &[TrackState], start: usize, span: usize) -> f32
 }
 
 /// The total base size of the `span` tracks starting at `start` (gutters excluded, the same for every start line)
-fn spanned_track_size(g_tracks: &[GridTrack], start: usize, span: usize) -> f32 {
-    g_tracks[2 * start + 1..2 * (start + span)].iter().map(|track| track.base_size).sum()
+fn spanned_track_size(grid_axis_tracks: &[GridTrack], start: usize, span: usize) -> f32 {
+    grid_axis_tracks[2 * start + 1..2 * (start + span)].iter().map(|track| track.base_size).sum()
 }
 
 /// Point an auto-placed item at the `span` grid-axis tracks starting at `start`
 fn set_item_grid_axis_lines(
     item: &mut GridItem,
-    grid_axis: AbsoluteAxis,
-    g_counts: TrackCounts,
+    grid_axis: AbstractAxis,
+    grid_axis_counts: TrackCounts,
     start: usize,
     span: usize,
 ) {
     let lines = Line {
-        start: g_counts.track_to_prev_oz_line(start as u16),
-        end: g_counts.track_to_prev_oz_line((start + span) as u16),
+        start: grid_axis_counts.track_to_prev_oz_line(start as u16),
+        end: grid_axis_counts.track_to_prev_oz_line((start + span) as u16),
     };
     let indexes = Line { start: (2 * start) as u16, end: (2 * (start + span)) as u16 };
     match grid_axis {
-        AbsoluteAxis::Horizontal => {
+        AbstractAxis::Inline => {
             item.column = lines;
             item.column_indexes = indexes;
         }
-        AbsoluteAxis::Vertical => {
+        AbstractAxis::Block => {
             item.row = lines;
             item.row_indexes = indexes;
         }
     }
 }
 
-/// A skipped space in a track and the item placed directly before it, which may align into it (spec §6.4)
+/// A skipped space in a track and the item placed directly before it, which may align into it
+/// (<https://drafts.csswg.org/css-grid-3/#stacking-self-alignment>)
 #[derive(Clone, Copy)]
 struct Opening {
     /// Stacking-axis range of the skipped space
@@ -258,7 +239,9 @@ enum OccupyOutcome {
     },
 }
 
-/// Per-track stacking-axis placement state (spec §4.3, §4.4, §6.4).
+/// Per-track stacking-axis placement state (<https://drafts.csswg.org/css-grid-3/#grid-lanes-dense-packing>,
+/// <https://drafts.csswg.org/css-grid-3/#grid-lanes-layout-algorithm>,
+/// <https://drafts.csswg.org/css-grid-3/#stacking-self-alignment>).
 ///
 /// The track's open end begins at `running_position`, with `last_item` holding the last item placed
 /// before the open end. When `dense` packing is on, bounded skipped spaces left behind earlier
@@ -360,12 +343,12 @@ fn lowest_opening_in_span(
     lowest
 }
 
-/// Spec §4.4 step 4: the highest skipped space the item fits into whose tracks have the same total size as its
+/// Step 4 of <https://drafts.csswg.org/css-grid-3/#grid-lanes-layout-algorithm>: the highest skipped space the item fits into whose tracks have the same total size as its
 /// normal placement, preferring the start-most of those within the tie threshold. Returns the start track and position.
 #[allow(clippy::too_many_arguments)]
 fn find_dense_placement(
     tracks: &[TrackState],
-    g_tracks: &[GridTrack],
+    grid_axis_tracks: &[GridTrack],
     normal_start: usize,
     span: usize,
     is_definite: bool,
@@ -373,14 +356,14 @@ fn find_dense_placement(
     normal_position: f32,
     tie_threshold: f32,
 ) -> Option<(usize, f32)> {
-    let normal_track_size = spanned_track_size(g_tracks, normal_start, span);
+    let normal_track_size = spanned_track_size(grid_axis_tracks, normal_start, span);
     let candidate_starts = if is_definite { normal_start..=normal_start } else { 0..=tracks.len() - span };
     let full_range = Line { start: 0.0, end: f32::INFINITY };
     let opening_at = |start: usize| -> Option<f32> {
-        if !is_definite && (start..start + span).any(|track| g_tracks[2 * track + 1].is_collapsed) {
+        if !is_definite && (start..start + span).any(|track| grid_axis_tracks[2 * track + 1].is_collapsed) {
             return None;
         }
-        if spanned_track_size(g_tracks, start, span) != normal_track_size {
+        if spanned_track_size(grid_axis_tracks, start, span) != normal_track_size {
             return None;
         }
         lowest_opening_in_span(tracks, start, span - 1, full_range, extent)
@@ -408,8 +391,9 @@ fn close_alignment_space(
     }
 }
 
-/// The largest grid-axis size contributions (margins included) of the auto-placed items sharing a span.
-/// One virtual item per possible start line stands in for the group during track sizing (spec §3.4.2).
+/// The largest grid-axis size contributions (margins included) of the auto-placed items sharing a span. One virtual
+/// item per possible start line stands in for the group during track sizing
+/// (<https://drafts.csswg.org/css-grid-3/#track-sizing-performance>).
 struct ItemGroup {
     /// Node of one of the group's items. Never laid out: the virtual items' contribution caches are pre-filled.
     node: NodeId,
@@ -426,6 +410,103 @@ struct ItemGroup {
     content_minimum: Option<ContentMinimum>,
 }
 
+impl ItemGroup {
+    /// Resolve the group's automatic minimum contribution for a virtual item spanning `item`'s tracks under the
+    /// current `inner_node_size` (<https://www.w3.org/TR/css-grid-1/#min-size-auto>).
+    fn resolve_minimum(
+        &self,
+        tree: &impl LayoutGridContainer,
+        item: &mut GridItem,
+        grid_axis: AbstractAxis,
+        grid_axis_tracks: &[GridTrack],
+        inner_node_size: Size<Option<f32>>,
+    ) -> f32 {
+        let spanned_tracks = &grid_axis_tracks[item.track_range_excluding_lines(grid_axis)];
+        let spans_auto_min_track = spanned_tracks
+            .iter()
+            .any(|track| track.min_track_sizing_function.behaves_as_auto(inner_node_size.get(grid_axis)));
+        let use_content_based_minimum = spans_auto_min_track
+            && (spanned_tracks.len() == 1
+                || !spanned_tracks.iter().any(|track| track.max_track_sizing_function.is_fr()));
+        match self.content_minimum {
+            Some(ContentMinimum { outer_contribution, outer_floor }) if use_content_based_minimum => {
+                let limit = item.spanned_fixed_track_limit(
+                    grid_axis,
+                    grid_axis_tracks,
+                    inner_node_size.get(grid_axis),
+                    &|val, basis| tree.resolve_calc_value(val, basis),
+                );
+                let clamped = match limit {
+                    Some(limit) => f32_min(outer_contribution, f32_max(limit, outer_floor)),
+                    None => outer_contribution,
+                };
+                f32_max(self.explicit_minimum, clamped)
+            }
+            _ => self.explicit_minimum,
+        }
+    }
+
+    /// Synthesize the group's virtual item for the grid-axis tracks `grid_axis_lines` (step 3 of
+    /// <https://drafts.csswg.org/css-grid-3/#track-sizing-performance>). The item has no styles of its own: the
+    /// contribution caches are pre-filled, so track sizing never reaches the tree.
+    #[allow(clippy::too_many_arguments)]
+    fn virtual_item(
+        &self,
+        tree: &impl LayoutGridContainer,
+        grid_axis: AbstractAxis,
+        grid_axis_tracks: &[GridTrack],
+        grid_axis_lines: Line<OriginZeroLine>,
+        grid_axis_indexes: Line<u16>,
+        stacking_axis_lines: Line<OriginZeroLine>,
+        inner_node_size: Size<Option<f32>>,
+    ) -> GridItem {
+        let stacking_axis_indexes = Line { start: 0, end: 2 };
+        let (row, column, row_indexes, column_indexes) = match grid_axis {
+            AbstractAxis::Inline => (stacking_axis_lines, grid_axis_lines, stacking_axis_indexes, grid_axis_indexes),
+            AbstractAxis::Block => (grid_axis_lines, stacking_axis_lines, grid_axis_indexes, stacking_axis_indexes),
+        };
+        let mut item = GridItem {
+            node: self.node,
+            source_order: u16::MAX,
+            row,
+            column,
+            is_compressible_replaced: false,
+            is_replaced: false,
+            overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
+            box_sizing: BoxSizing::BorderBox,
+            size: Size::auto(),
+            min_size: Size::auto(),
+            max_size: Size::auto(),
+            aspect_ratio: None,
+            padding: Rect::zero(),
+            border: Rect::zero(),
+            margin: Rect::zero(),
+            align_self: AlignSelf::START,
+            justify_self: AlignSelf::START,
+            baseline: None,
+            baseline_shim: 0.0,
+            row_indexes,
+            column_indexes,
+            crosses_flexible_row: false,
+            crosses_flexible_column: false,
+            crosses_intrinsic_row: false,
+            crosses_intrinsic_column: false,
+            grid_area_size_cache: None,
+            known_dimensions_cache: None,
+            min_content_contribution_cache: Size::NONE.with(grid_axis, Some(self.min_content)),
+            minimum_contribution_cache: Size::NONE,
+            max_content_contribution_cache: Size::NONE.with(grid_axis, Some(self.max_content)),
+            y_position: 0.0,
+            height: 0.0,
+            oof_candidates: OofCandidates::NONE,
+        };
+
+        let minimum = self.resolve_minimum(tree, &mut item, grid_axis, grid_axis_tracks, inner_node_size);
+        item.minimum_contribution_cache.set(grid_axis, Some(minimum));
+        item
+    }
+}
+
 /// Aggregated content-based automatic minimum for a span group before the fixed-track limit clamp.
 ///
 /// For any individual item with content-based minimum `c`, margin `m`, and padding+border `pb`, the
@@ -440,25 +521,26 @@ struct ContentMinimum {
     outer_floor: f32,
 }
 
-/// Group the auto-placed items by span and measure their grid-axis contributions (spec §3.4.2 steps 1 and 2).
-/// Items are measured with an indefinite grid area, as they would be when contributing to intrinsic tracks.
+/// Group the auto-placed items by span and measure their grid-axis contributions (steps 1 and 2 of
+/// <https://drafts.csswg.org/css-grid-3/#track-sizing-performance>). Items are measured with an indefinite grid
+/// area, as they would be when contributing to intrinsic tracks.
 fn collect_item_groups(
     tree: &mut impl LayoutGridContainer,
     items: &mut [GridItem],
-    g_axis: AbstractAxis,
+    grid_axis: AbstractAxis,
     inner_node_size: Size<Option<f32>>,
 ) -> Vec<ItemGroup> {
     let mut groups: Vec<ItemGroup> = Vec::new();
     // Contributions are measured under min-/max-content in the grid axis, as in the shared track sizing, and at
     // the stacking-axis content-box size when it is definite, as the definitely placed items are
-    let grid_area_size = inner_node_size.with(g_axis, None);
+    let grid_area_size = inner_node_size.with(grid_axis, None);
     for item in items.iter_mut() {
-        let span = item.span(g_axis);
-        let margin = item.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree).get(g_axis);
-        let min_content = item.min_content_contribution_cached(g_axis, tree, grid_area_size, grid_area_size);
-        let max_content = item.max_content_contribution_cached(g_axis, tree, grid_area_size, grid_area_size);
+        let span = item.span(grid_axis);
+        let margin = item.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree).get(grid_axis);
+        let min_content = item.min_content_contribution_cached(grid_axis, tree, grid_area_size, grid_area_size);
+        let max_content = item.max_content_contribution_cached(grid_axis, tree, grid_area_size, grid_area_size);
         let padding_border = item.padding_border_size(tree, grid_area_size);
-        let explicit_minimum = item.explicit_minimum_contribution(tree, g_axis, grid_area_size, padding_border);
+        let explicit_minimum = item.explicit_minimum_contribution(tree, grid_axis, grid_area_size, padding_border);
         let content_minimum = if explicit_minimum.is_some() {
             None
         } else {
@@ -466,13 +548,14 @@ fn collect_item_groups(
             // maximum sizes, with indefinite percentages resolved against zero
             let mut content_minimum = min_content;
             if item.is_compressible_replaced {
-                let size = item.size.get(g_axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
-                let max_size = item.max_size.get(g_axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
+                let size = item.size.get(grid_axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
+                let max_size =
+                    item.max_size.get(grid_axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
                 content_minimum = content_minimum.maybe_min(size).maybe_min(max_size);
             }
             Some(ContentMinimum {
                 outer_contribution: content_minimum + margin,
-                outer_floor: f32_min(content_minimum, padding_border.get(g_axis)) + margin,
+                outer_floor: f32_min(content_minimum, padding_border.get(grid_axis)) + margin,
             })
         };
 
@@ -506,101 +589,6 @@ fn collect_item_groups(
         }
     }
     groups
-}
-
-impl ItemGroup {
-    /// Resolve the group's automatic minimum contribution for a virtual item spanning `item`'s tracks
-    /// under the current `inner_node_size` (css-grid-1 §6.6).
-    fn resolve_minimum(
-        &self,
-        tree: &impl LayoutGridContainer,
-        item: &mut GridItem,
-        g_axis: AbstractAxis,
-        g_tracks: &[GridTrack],
-        inner_node_size: Size<Option<f32>>,
-    ) -> f32 {
-        let spanned_tracks = &g_tracks[item.track_range_excluding_lines(g_axis)];
-        let spans_auto_min_track = spanned_tracks
-            .iter()
-            .any(|track| track.min_track_sizing_function.behaves_as_auto(inner_node_size.get(g_axis)));
-        let use_content_based_minimum = spans_auto_min_track
-            && (spanned_tracks.len() == 1
-                || !spanned_tracks.iter().any(|track| track.max_track_sizing_function.is_fr()));
-        match self.content_minimum {
-            Some(ContentMinimum { outer_contribution, outer_floor }) if use_content_based_minimum => {
-                let limit =
-                    item.spanned_fixed_track_limit(g_axis, g_tracks, inner_node_size.get(g_axis), &|val, basis| {
-                        tree.resolve_calc_value(val, basis)
-                    });
-                let clamped = match limit {
-                    Some(limit) => f32_min(outer_contribution, f32_max(limit, outer_floor)),
-                    None => outer_contribution,
-                };
-                f32_max(self.explicit_minimum, clamped)
-            }
-            _ => self.explicit_minimum,
-        }
-    }
-
-    /// Synthesize the group's virtual item for the grid-axis tracks `g_lines` (spec §3.4.2 step 3). The item has
-    /// no styles of its own: the contribution caches are pre-filled, so track sizing never reaches the tree.
-    #[allow(clippy::too_many_arguments)]
-    fn virtual_item(
-        &self,
-        tree: &impl LayoutGridContainer,
-        grid_axis: AbsoluteAxis,
-        g_axis: AbstractAxis,
-        g_tracks: &[GridTrack],
-        g_lines: Line<OriginZeroLine>,
-        g_indexes: Line<u16>,
-        s_lines: Line<OriginZeroLine>,
-        inner_node_size: Size<Option<f32>>,
-    ) -> GridItem {
-        let s_indexes = Line { start: 0, end: 2 };
-        let (row, column, row_indexes, column_indexes) = match grid_axis {
-            AbsoluteAxis::Horizontal => (s_lines, g_lines, s_indexes, g_indexes),
-            AbsoluteAxis::Vertical => (g_lines, s_lines, g_indexes, s_indexes),
-        };
-        let mut item = GridItem {
-            node: self.node,
-            source_order: u16::MAX,
-            row,
-            column,
-            is_compressible_replaced: false,
-            is_replaced: false,
-            overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
-            box_sizing: BoxSizing::BorderBox,
-            size: Size::auto(),
-            min_size: Size::auto(),
-            max_size: Size::auto(),
-            aspect_ratio: None,
-            padding: Rect::zero(),
-            border: Rect::zero(),
-            margin: Rect::zero(),
-            align_self: AlignSelf::START,
-            justify_self: AlignSelf::START,
-            baseline: None,
-            baseline_shim: 0.0,
-            row_indexes,
-            column_indexes,
-            crosses_flexible_row: false,
-            crosses_flexible_column: false,
-            crosses_intrinsic_row: false,
-            crosses_intrinsic_column: false,
-            grid_area_size_cache: None,
-            known_dimensions_cache: None,
-            min_content_contribution_cache: Size::NONE.with(g_axis, Some(self.min_content)),
-            minimum_contribution_cache: Size::NONE,
-            max_content_contribution_cache: Size::NONE.with(g_axis, Some(self.max_content)),
-            y_position: 0.0,
-            height: 0.0,
-            oof_candidates: OofCandidates::NONE,
-        };
-
-        let minimum = self.resolve_minimum(tree, &mut item, g_axis, g_tracks, inner_node_size);
-        item.minimum_contribution_cache.set(g_axis, Some(minimum));
-        item
-    }
 }
 
 /// Grid Lanes layout algorithm
@@ -637,19 +625,14 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         mut inner_node_size,
     } = constants;
 
-    let grid_axis = style.grid_lanes_direction().grid_axis();
-    let stacking_axis = style.grid_lanes_direction().stacking_axis();
-    let g_axis = abstract_axis(grid_axis);
-    let s_axis = abstract_axis(stacking_axis);
+    let grid_axis = style.grid_lanes_direction().grid_axis().as_abstract_naive();
+    let stacking_axis = style.grid_lanes_direction().stacking_axis().as_abstract_naive();
     let fit_tolerance = style.fit_tolerance();
     let dense = style.grid_auto_flow().is_dense();
-    let stacking_gap_style: LengthPercentage = match stacking_axis {
-        AbsoluteAxis::Horizontal => style.gap().width,
-        AbsoluteAxis::Vertical => style.gap().height,
-    };
-    let (g_align_content, s_align_content) = match grid_axis {
-        AbsoluteAxis::Horizontal => (justify_content, align_content),
-        AbsoluteAxis::Vertical => (align_content, justify_content),
+    let stacking_gap_style = style.gap().get(stacking_axis);
+    let (grid_axis_alignment, stacking_axis_alignment) = match grid_axis {
+        AbstractAxis::Inline => (justify_content, align_content),
+        AbstractAxis::Block => (align_content, justify_content),
     };
 
     if run_mode == RunMode::ComputeSize {
@@ -671,6 +654,8 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         }
     }
 
+    // 1. Resolve the explicit grid in the grid axis
+    // The stacking axis has a single implicit track.
     let auto_fit_container_size = outer_node_size
         .or(max_size)
         .or(min_size)
@@ -689,34 +674,31 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         None => AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
     });
 
-    // Compute the number of rows and columns in the explicit grid *template*
-    // (explicit tracks from grid_areas are computed separately below)
-
-    // 2. Resolve the explicit grid in the grid axis. The stacking axis has a single implicit "track".
-    let (g_auto_repetition_count, g_template_track_count) = compute_explicit_grid_size_in_axis(
+    let (auto_repetition_count, template_track_count) = compute_explicit_grid_size_in_axis(
         &style,
-        auto_fit_container_size.get(g_axis),
-        auto_repeat_fit_strategy.get(g_axis),
+        auto_fit_container_size.get(grid_axis),
+        auto_repeat_fit_strategy.get(grid_axis),
         |val, basis| tree.calc(val, basis),
-        grid_axis,
+        grid_axis.as_abs_naive(),
     );
     let (col_auto_repetition_count, row_auto_repetition_count) = match grid_axis {
-        AbsoluteAxis::Horizontal => (g_auto_repetition_count, 0),
-        AbsoluteAxis::Vertical => (0, g_auto_repetition_count),
+        AbstractAxis::Inline => (auto_repetition_count, 0),
+        AbstractAxis::Block => (0, auto_repetition_count),
     };
     let mut name_resolver = NamedLineResolver::new(&style, col_auto_repetition_count, row_auto_repetition_count);
-    let explicit_g_count = match grid_axis {
-        AbsoluteAxis::Horizontal => g_template_track_count.max(name_resolver.area_column_count()),
-        AbsoluteAxis::Vertical => g_template_track_count.max(name_resolver.area_row_count()),
+    let explicit_track_count = match grid_axis {
+        AbstractAxis::Inline => template_track_count.max(name_resolver.area_column_count()),
+        AbstractAxis::Block => template_track_count.max(name_resolver.area_row_count()),
     }
     .min(MAX_GRID_TRACKS);
     match grid_axis {
-        AbsoluteAxis::Horizontal => name_resolver.set_explicit_column_count(explicit_g_count),
-        AbsoluteAxis::Vertical => name_resolver.set_explicit_row_count(explicit_g_count),
+        AbstractAxis::Inline => name_resolver.set_explicit_column_count(explicit_track_count),
+        AbstractAxis::Block => name_resolver.set_explicit_row_count(explicit_track_count),
     }
 
-    // 3. Create the grid items and resolve their grid-axis placement. Items with a definite grid-axis
-    // position come first so that they alone can be passed to the track sizing algorithm.
+    // 2. Create the grid items
+    // Items with a definite grid-axis position come first so that they alone can be passed to the track sizing
+    // algorithm.
     let child_count = tree.child_count(node);
     let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
     let mut placements: Vec<ItemPlacement> = Vec::with_capacity(child_count);
@@ -726,27 +708,29 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         if child_style.box_generation_mode() == BoxGenerationMode::None || child_style.position().is_out_of_flow() {
             continue;
         }
-        let g_placement = match grid_axis {
-            AbsoluteAxis::Horizontal => name_resolver.resolve_column_names(&child_style.grid_column()),
-            AbsoluteAxis::Vertical => name_resolver.resolve_row_names(&child_style.grid_row()),
+        let grid_axis_placement = match grid_axis {
+            AbstractAxis::Inline => name_resolver.resolve_column_names(&child_style.grid_column()),
+            AbstractAxis::Block => name_resolver.resolve_row_names(&child_style.grid_row()),
         }
-        .into_origin_zero(explicit_g_count);
-        let s_placement = Line { start: OriginZeroGridPlacement::Auto, end: OriginZeroGridPlacement::Auto };
+        .into_origin_zero(explicit_track_count);
+        let stacking_axis_placement = Line { start: OriginZeroGridPlacement::Auto, end: OriginZeroGridPlacement::Auto };
         let placement = match grid_axis {
-            AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: g_placement, vertical: s_placement },
-            AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: s_placement, vertical: g_placement },
+            AbstractAxis::Inline => {
+                InBothAbsAxis { horizontal: grid_axis_placement, vertical: stacking_axis_placement }
+            }
+            AbstractAxis::Block => InBothAbsAxis { horizontal: stacking_axis_placement, vertical: grid_axis_placement },
         };
         let mut item =
             GridItem::new_with_style_and_order(child_node, child_style, align_items, justify_items, index as u16);
         // Items are not stretched in the stacking axis when measured: they take their max-content size
-        let s_self_alignment = match stacking_axis {
-            AbsoluteAxis::Horizontal => &mut item.justify_self,
-            AbsoluteAxis::Vertical => &mut item.align_self,
+        let stacking_self_alignment = match stacking_axis {
+            AbstractAxis::Inline => &mut item.justify_self,
+            AbstractAxis::Block => &mut item.align_self,
         };
-        if s_self_alignment.is_stretch_or_normal() {
-            *s_self_alignment = AlignSelf::START;
+        if stacking_self_alignment.is_stretch_or_normal() {
+            *stacking_self_alignment = AlignSelf::START;
         }
-        if g_placement.is_definite() {
+        if grid_axis_placement.is_definite() {
             items.insert(definite_count, item);
             placements.insert(definite_count, placement);
             definite_count += 1;
@@ -756,19 +740,21 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         }
     }
 
-    // 4. Grid-axis track counts: definitely placed items and auto-placed items whose span exceeds
-    // the current grid size may create implicit tracks.
+    // 3. Estimate grid-axis track counts
+    // Definitely placed items and auto-placed items whose span exceeds the current grid size may create implicit
+    // tracks.
     let mut min_line: i16 = 0;
-    let mut max_line: i16 = explicit_g_count as i16;
+    let mut max_line: i16 = explicit_track_count as i16;
     for placement in placements[..definite_count].iter() {
-        let lines = placement.get(grid_axis).resolve_definite_grid_lines();
+        let lines = placement.get(grid_axis.as_abs_naive()).resolve_definite_grid_lines();
         min_line = min_line.min(lines.start.0);
         max_line = max_line.max(lines.end.0);
     }
     let mut max_auto_span: usize = 0;
     let mut auto_span_sum: usize = 0;
     for placement in placements[definite_count..].iter() {
-        let span = (placement.get(grid_axis).indefinite_span().max(1) as usize).min(MAX_GRID_TRACKS as usize);
+        let span =
+            (placement.get(grid_axis.as_abs_naive()).indefinite_span().max(1) as usize).min(MAX_GRID_TRACKS as usize);
         max_auto_span = max_auto_span.max(span);
         auto_span_sum = auto_span_sum.saturating_add(span);
     }
@@ -776,27 +762,32 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         let required_end = min_line.saturating_add(max_auto_span as i16);
         max_line = max_line.max(required_end);
     }
-    let g_counts =
-        TrackCounts::from_raw((-min_line) as u16, explicit_g_count, (max_line - explicit_g_count as i16) as u16);
-    let s_counts = TrackCounts::from_raw(0, 1, 0);
-    let track_count = (g_counts.negative_implicit + g_counts.explicit + g_counts.positive_implicit) as usize;
+    let grid_axis_counts = TrackCounts::from_raw(
+        (-min_line) as u16,
+        explicit_track_count,
+        (max_line - explicit_track_count as i16) as u16,
+    );
+    let stacking_axis_counts = TrackCounts::from_raw(0, 1, 0);
+    let track_count =
+        (grid_axis_counts.negative_implicit + grid_axis_counts.explicit + grid_axis_counts.positive_implicit) as usize;
     let (col_counts, row_counts) = match grid_axis {
-        AbsoluteAxis::Horizontal => (g_counts, s_counts),
-        AbsoluteAxis::Vertical => (s_counts, g_counts),
+        AbstractAxis::Inline => (grid_axis_counts, stacking_axis_counts),
+        AbstractAxis::Block => (stacking_axis_counts, grid_axis_counts),
     };
 
-    // 5. Initialize tracks. The stacking axis gets one auto track so that items see an indefinite
-    // stacking-axis grid area during track sizing.
-    // For `auto-fit` collapsing (CSS Grid 3 §2.5.1), tracks occupied by definitely placed items
-    // plus the first `auto_span_sum` tracks are considered occupied; remaining `auto-fit` tracks collapse.
+    // 4. Initialize tracks
+    // The stacking axis gets one auto track so that items see an indefinite stacking-axis grid area during track
+    // sizing. For `auto-fit` collapsing (https://drafts.csswg.org/css-grid-3/#repeat-auto-fit), tracks occupied
+    // by definitely placed items plus the first `auto_span_sum` tracks are considered occupied; remaining
+    // `auto-fit` tracks collapse.
     let mut occupied_tracks: Vec<bool> = Vec::new();
-    if g_auto_repetition_count > 0 && track_count > 0 {
+    if auto_repetition_count > 0 && track_count > 0 {
         occupied_tracks.resize(track_count, false);
         for slot in occupied_tracks.iter_mut().take(auto_span_sum) {
             *slot = true;
         }
         for placement in placements[..definite_count].iter() {
-            let lines = placement.get(grid_axis).resolve_definite_grid_lines();
+            let lines = placement.get(grid_axis.as_abs_naive()).resolve_definite_grid_lines();
             let start = (lines.start.0 - min_line) as usize;
             let end = (lines.end.0 - min_line) as usize;
             for slot in occupied_tracks[start..end].iter_mut() {
@@ -804,77 +795,88 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             }
         }
     }
-    let mut g_tracks = GridTrackVec::new();
-    initialize_grid_tracks(&mut g_tracks, g_counts, &style, grid_axis, g_auto_repetition_count, |track_index| {
-        occupied_tracks.get(track_index).copied().unwrap_or(true)
-    });
-    let mut s_tracks: GridTrackVec<GridTrack> = GridTrackVec::new();
-    s_tracks.push(GridTrack::gutter(LengthPercentage::ZERO));
-    s_tracks.push(GridTrack::new(MinTrackSizingFunction::AUTO, MaxTrackSizingFunction::AUTO));
-    s_tracks.push(GridTrack::gutter(LengthPercentage::ZERO));
+    let mut grid_axis_tracks = GridTrackVec::new();
+    initialize_grid_tracks(
+        &mut grid_axis_tracks,
+        grid_axis_counts,
+        &style,
+        grid_axis.as_abs_naive(),
+        auto_repetition_count,
+        |track_index| occupied_tracks.get(track_index).copied().unwrap_or(true),
+    );
+    let mut stacking_axis_tracks: GridTrackVec<GridTrack> = GridTrackVec::new();
+    stacking_axis_tracks.push(GridTrack::gutter(LengthPercentage::ZERO));
+    stacking_axis_tracks.push(GridTrack::new(MinTrackSizingFunction::AUTO, MaxTrackSizingFunction::AUTO));
+    stacking_axis_tracks.push(GridTrack::gutter(LengthPercentage::ZERO));
 
     drop(style);
 
     // Definite items get their resolved grid-axis lines; auto items get a provisional placement at the first
     // line (overwritten once they are placed below) so that track indexes can be resolved for every item.
     for (item, placement) in items.iter_mut().zip(placements.iter()) {
-        let g_placement = placement.get(grid_axis);
-        let g_lines = if g_placement.is_definite() {
-            g_placement.resolve_definite_grid_lines()
+        let grid_axis_placement = placement.get(grid_axis.as_abs_naive());
+        let grid_axis_lines = if grid_axis_placement.is_definite() {
+            grid_axis_placement.resolve_definite_grid_lines()
         } else {
-            let span = (g_placement.indefinite_span() as usize).clamp(1, track_count.max(1)) as u16;
-            Line { start: g_counts.track_to_prev_oz_line(0), end: g_counts.track_to_prev_oz_line(span) }
+            let span = (grid_axis_placement.indefinite_span() as usize).clamp(1, track_count.max(1)) as u16;
+            Line { start: grid_axis_counts.track_to_prev_oz_line(0), end: grid_axis_counts.track_to_prev_oz_line(span) }
         };
-        let s_lines = Line { start: s_counts.track_to_prev_oz_line(0), end: s_counts.track_to_prev_oz_line(1) };
+        let stacking_axis_lines = Line {
+            start: stacking_axis_counts.track_to_prev_oz_line(0),
+            end: stacking_axis_counts.track_to_prev_oz_line(1),
+        };
         match grid_axis {
-            AbsoluteAxis::Horizontal => {
-                item.column = g_lines;
-                item.row = s_lines;
+            AbstractAxis::Inline => {
+                item.column = grid_axis_lines;
+                item.row = stacking_axis_lines;
             }
-            AbsoluteAxis::Vertical => {
-                item.row = g_lines;
-                item.column = s_lines;
+            AbstractAxis::Block => {
+                item.row = grid_axis_lines;
+                item.column = stacking_axis_lines;
             }
         }
     }
     drop(placements);
 
-    // Auto-placed items are assumed to be placed at every possible start line for track sizing (spec §3.4).
-    // Rather than copying every item, one virtual item per span group stands in for the group at each start
-    // line (§3.4.2). Virtual items matter if some grid-axis track is intrinsically sized, or while the
-    // container's grid-axis size is indefinite if any track uses percentages (treated as auto) or flex units
-    // (sized from item contributions in step 5 of track sizing).
-    let s_lines = Line { start: s_counts.track_to_prev_oz_line(0), end: s_counts.track_to_prev_oz_line(1) };
+    // Auto-placed items are assumed to be placed at every possible start line for track sizing
+    // (https://drafts.csswg.org/css-grid-3/#track-sizing). Rather than copying every item, one virtual item per
+    // span group stands in for the group at each start line
+    // (https://drafts.csswg.org/css-grid-3/#track-sizing-performance). Virtual items matter if some grid-axis
+    // track is intrinsically sized, or while the container's grid-axis size is indefinite if any track uses
+    // percentages (treated as auto) or flex units (sized from item contributions in step 5 of track sizing).
+    let stacking_axis_lines = Line {
+        start: stacking_axis_counts.track_to_prev_oz_line(0),
+        end: stacking_axis_counts.track_to_prev_oz_line(1),
+    };
     let mut virtual_groups: Vec<ItemGroup> = Vec::new();
     let mut virtual_group_indexes: Vec<usize> = Vec::new();
-    let g_size_indefinite = inner_node_size.get(g_axis).is_none();
+    let grid_axis_size_indefinite = inner_node_size.get(grid_axis).is_none();
     if track_count > 0
-        && g_tracks.iter().any(|track| {
+        && grid_axis_tracks.iter().any(|track| {
             track.has_intrinsic_sizing_function()
-                || (g_size_indefinite && (track.uses_percentage() || track.is_flexible()))
+                || (grid_axis_size_indefinite && (track.uses_percentage() || track.is_flexible()))
         })
     {
-        virtual_groups = collect_item_groups(tree, &mut items[definite_count..], g_axis, inner_node_size);
+        virtual_groups = collect_item_groups(tree, &mut items[definite_count..], grid_axis, inner_node_size);
         let mut virtual_items: Vec<GridItem> = Vec::new();
         for (group_index, group) in virtual_groups.iter().enumerate() {
             let span = (group.span as usize).clamp(1, track_count);
             for start in 0..=track_count.saturating_sub(span) {
-                if !(start..start + span).all(|track| !g_tracks[2 * track + 1].is_collapsed) {
+                if !(start..start + span).all(|track| !grid_axis_tracks[2 * track + 1].is_collapsed) {
                     continue;
                 }
-                let g_lines = Line {
-                    start: g_counts.track_to_prev_oz_line(start as u16),
-                    end: g_counts.track_to_prev_oz_line((start + span) as u16),
+                let grid_axis_lines = Line {
+                    start: grid_axis_counts.track_to_prev_oz_line(start as u16),
+                    end: grid_axis_counts.track_to_prev_oz_line((start + span) as u16),
                 };
-                let g_indexes = Line { start: (2 * start) as u16, end: (2 * (start + span)) as u16 };
+                let grid_axis_indexes = Line { start: (2 * start) as u16, end: (2 * (start + span)) as u16 };
                 virtual_items.push(group.virtual_item(
                     tree,
                     grid_axis,
-                    g_axis,
-                    &g_tracks,
-                    g_lines,
-                    g_indexes,
-                    s_lines,
+                    &grid_axis_tracks,
+                    grid_axis_lines,
+                    grid_axis_indexes,
+                    stacking_axis_lines,
                     inner_node_size,
                 ));
                 virtual_group_indexes.push(group_index);
@@ -886,21 +888,22 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     resolve_item_track_indexes(&mut items, col_counts, row_counts);
     match grid_axis {
-        AbsoluteAxis::Horizontal => {
-            determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &g_tracks, &s_tracks)
+        AbstractAxis::Inline => {
+            determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &grid_axis_tracks, &stacking_axis_tracks)
         }
-        AbsoluteAxis::Vertical => {
-            determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &s_tracks, &g_tracks)
+        AbstractAxis::Block => {
+            determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut items, &stacking_axis_tracks, &grid_axis_tracks)
         }
     }
 
-    // 6. Size the grid-axis tracks from the definitely placed items and the virtual items
+    // 5. Size the grid-axis tracks from the definitely placed items and the virtual items
     // Items are measured at the stacking-axis content-box size when it is definite, as grid items are measured at
     // their column sizes once those are known
-    let s_inner_size = inner_node_size.get(s_axis);
-    let s_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32> = match s_inner_size {
+    let stacking_axis_inner_size = inner_node_size.get(stacking_axis);
+    let stacking_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32> = match stacking_axis_inner_size
+    {
         Some(size) => {
-            s_tracks[1].base_size = size;
+            stacking_axis_tracks[1].base_size = size;
             |track, _, _| Some(track.base_size)
         }
         None => |track, parent_size, tree| {
@@ -909,58 +912,60 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     };
     track_sizing_algorithm(
         tree,
-        g_axis,
-        inner_min_size.get(g_axis),
-        inner_max_size.get(g_axis),
-        g_align_content,
-        s_align_content,
+        grid_axis,
+        inner_min_size.get(grid_axis),
+        inner_max_size.get(grid_axis),
+        grid_axis_alignment,
+        stacking_axis_alignment,
         available_grid_space,
         inner_node_size,
-        &mut g_tracks,
-        &mut s_tracks,
+        &mut grid_axis_tracks,
+        &mut stacking_axis_tracks,
         &mut items[..sizing_count],
-        s_track_size_estimate,
+        stacking_track_size_estimate,
         false,
     );
-    let g_track_sum = g_tracks.iter().map(|track| track.base_size).sum::<f32>();
+    let track_size_sum = grid_axis_tracks.iter().map(|track| track.base_size).sum::<f32>();
 
     // The container's grid-axis size is now final
     let resolved_style_size = known_dimensions.or(preferred_size);
-    let g_border_box = resolved_style_size
-        .get(g_axis)
-        .unwrap_or(g_track_sum + axis_sum(content_box_inset, grid_axis))
-        .maybe_clamp(min_size.get(g_axis), max_size.get(g_axis))
-        .max(padding_border_size.get(g_axis));
-    let g_content_box = f32_max(0.0, g_border_box - axis_sum(content_box_inset, grid_axis));
-    inner_node_size.set(g_axis, Some(g_content_box));
+    let grid_axis_border_box = resolved_style_size
+        .get(grid_axis)
+        .unwrap_or(track_size_sum + content_box_inset.grid_axis_sum(grid_axis.as_abs_naive()))
+        .maybe_clamp(min_size.get(grid_axis), max_size.get(grid_axis))
+        .max(padding_border_size.get(grid_axis));
+    let grid_axis_content_box =
+        f32_max(0.0, grid_axis_border_box - content_box_inset.grid_axis_sum(grid_axis.as_abs_naive()));
+    inner_node_size.set(grid_axis, Some(grid_axis_content_box));
 
     // Percentage track sizes and gaps resolve against the now-definite content box, so track sizing is re-run once
     // when the container's grid-axis size was indefinite, as the grid algorithm does
-    if outer_node_size.get(g_axis).is_none() && g_tracks.iter().any(|track| track.uses_percentage()) {
+    if outer_node_size.get(grid_axis).is_none() && grid_axis_tracks.iter().any(|track| track.uses_percentage()) {
         for item in items[..definite_count].iter_mut() {
             item.grid_area_size_cache = None;
-            item.min_content_contribution_cache.set(g_axis, None);
-            item.max_content_contribution_cache.set(g_axis, None);
-            item.minimum_contribution_cache.set(g_axis, None);
+            item.min_content_contribution_cache.set(grid_axis, None);
+            item.max_content_contribution_cache.set(grid_axis, None);
+            item.minimum_contribution_cache.set(grid_axis, None);
         }
         for (item, &group_index) in items[definite_count..sizing_count].iter_mut().zip(virtual_group_indexes.iter()) {
             item.grid_area_size_cache = None;
-            let minimum = virtual_groups[group_index].resolve_minimum(tree, item, g_axis, &g_tracks, inner_node_size);
-            item.minimum_contribution_cache.set(g_axis, Some(minimum));
+            let minimum =
+                virtual_groups[group_index].resolve_minimum(tree, item, grid_axis, &grid_axis_tracks, inner_node_size);
+            item.minimum_contribution_cache.set(grid_axis, Some(minimum));
         }
         track_sizing_algorithm(
             tree,
-            g_axis,
-            inner_min_size.get(g_axis),
-            inner_max_size.get(g_axis),
-            g_align_content,
-            s_align_content,
+            grid_axis,
+            inner_min_size.get(grid_axis),
+            inner_max_size.get(grid_axis),
+            grid_axis_alignment,
+            stacking_axis_alignment,
             available_grid_space,
             inner_node_size,
-            &mut g_tracks,
-            &mut s_tracks,
+            &mut grid_axis_tracks,
+            &mut stacking_axis_tracks,
             &mut items[..sizing_count],
-            s_track_size_estimate,
+            stacking_track_size_estimate,
             false,
         );
     }
@@ -970,18 +975,19 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     let only_grid_axis_requested = matches!(
         (inputs.axis, grid_axis),
-        (RequestedAxis::Horizontal, AbsoluteAxis::Horizontal) | (RequestedAxis::Vertical, AbsoluteAxis::Vertical)
+        (RequestedAxis::Horizontal, AbstractAxis::Inline) | (RequestedAxis::Vertical, AbstractAxis::Block)
     );
     if run_mode == RunMode::ComputeSize && only_grid_axis_requested {
         let mut size = Size::ZERO;
-        size.set(g_axis, g_border_box);
+        size.set(grid_axis, grid_axis_border_box);
         return LayoutOutput::from_outer_size(size);
     }
 
-    // 7. Place items along the stacking axis (spec §4.4), measuring each item's stacking-axis size as it is placed
-    let tie_threshold = fit_tolerance.resolve_or_zero(Some(g_content_box), |val, basis| tree.calc(val, basis));
+    // 6. Place items along the stacking axis
+    // Each item is measured as it is placed: https://drafts.csswg.org/css-grid-3/#grid-lanes-layout-algorithm
+    let tie_threshold = fit_tolerance.resolve_or_zero(Some(grid_axis_content_box), |val, basis| tree.calc(val, basis));
     let stacking_gap =
-        stacking_gap_style.resolve_or_zero(inner_node_size.get(s_axis), |val, basis| tree.calc(val, basis));
+        stacking_gap_style.resolve_or_zero(inner_node_size.get(stacking_axis), |val, basis| tree.calc(val, basis));
     let mut track_states: Vec<TrackState> = Vec::with_capacity(track_count);
     track_states.resize_with(track_count, || TrackState {
         running_position: 0.0,
@@ -1001,10 +1007,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     for &index in document_order.iter() {
         let item = &mut items[index];
         let is_definite = index < definite_count;
-        let indexes = match grid_axis {
-            AbsoluteAxis::Horizontal => item.column_indexes,
-            AbsoluteAxis::Vertical => item.row_indexes,
-        };
+        let indexes = item.placement_indexes(grid_axis);
         let span = ((indexes.end - indexes.start) / 2) as usize;
         let mut start_track = if is_definite {
             (indexes.start / 2) as usize
@@ -1014,7 +1017,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             // otherwise the first candidate.
             let last_start = track_count - span;
             let is_uncollapsed =
-                |start: usize| (start..start + span).all(|track| !g_tracks[2 * track + 1].is_collapsed);
+                |start: usize| (start..start + span).all(|track| !grid_axis_tracks[2 * track + 1].is_collapsed);
             let lowest = (0..=last_start)
                 .filter(|&start| is_uncollapsed(start))
                 .map(|start| max_running_position(&track_states, start, span))
@@ -1028,27 +1031,29 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             } else {
                 candidates.find(|&start| start >= cursor).unwrap_or(first_candidate)
             };
-            set_item_grid_axis_lines(item, grid_axis, g_counts, start, span);
+            set_item_grid_axis_lines(item, grid_axis, grid_axis_counts, start, span);
             start
         };
         let mut position = max_running_position(&track_states, start_track, span);
 
         // The item's containing block is its grid area in the grid axis and the container's content box in the stacking axis
         let mut grid_area_size = inner_node_size;
-        grid_area_size.set(g_axis, Some(spanned_track_size(&g_tracks, start_track, span)));
+        grid_area_size.set(grid_axis, Some(spanned_track_size(&grid_axis_tracks, start_track, span)));
         let margins = item.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree);
         let outer_size = f32_max(
             0.0,
-            item.max_content_contribution(s_axis, tree, grid_area_size, grid_area_size) + margins.get(s_axis),
+            item.max_content_contribution(stacking_axis, tree, grid_area_size, grid_area_size)
+                + margins.get(stacking_axis),
         );
         let extent = outer_size + stacking_gap;
 
-        // Dense packing backfills a skipped space of the same track size instead, leaving the cursor
-        // as it was while updating any open-end track's running position (spec §4.4 step 4)
+        // Dense packing backfills a skipped space of the same track size instead, leaving the cursor as it
+        // was while updating any open-end track's running position (step 4 of
+        // https://drafts.csswg.org/css-grid-3/#grid-lanes-layout-algorithm)
         let backfill = if dense {
             find_dense_placement(
                 &track_states,
-                &g_tracks,
+                &grid_axis_tracks,
                 start_track,
                 span,
                 is_definite,
@@ -1063,7 +1068,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         match backfill {
             Some((dense_start, dense_position)) => {
                 if dense_start != start_track {
-                    set_item_grid_axis_lines(item, grid_axis, g_counts, dense_start, span);
+                    set_item_grid_axis_lines(item, grid_axis, grid_axis_counts, dense_start, span);
                 }
                 for track in &mut track_states[dense_start..dense_start + span] {
                     match track.occupy(dense_position, extent, index) {
@@ -1095,34 +1100,42 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         lane_placements[index] = LanePlacement { start_track, span, position, outer_size, alignment_space };
     }
 
-    // 8. The container's stacking-axis size (spec §5: the stacking range when indefinite)
-    let s_border_box = resolved_style_size
-        .get(s_axis)
-        .unwrap_or(stacking_range_end + axis_sum(content_box_inset, stacking_axis))
-        .maybe_clamp(min_size.get(s_axis), max_size.get(s_axis))
-        .max(padding_border_size.get(s_axis));
+    // 7. Resolve the container's stacking-axis size
+    // When indefinite, this is the stacking range: https://drafts.csswg.org/css-grid-3/#intrinsic-sizes
+    let stacking_axis_border_box = resolved_style_size
+        .get(stacking_axis)
+        .unwrap_or(stacking_range_end + content_box_inset.grid_axis_sum(stacking_axis.as_abs_naive()))
+        .maybe_clamp(min_size.get(stacking_axis), max_size.get(stacking_axis))
+        .max(padding_border_size.get(stacking_axis));
     let mut container_border_box = Size::ZERO;
-    container_border_box.set(g_axis, g_border_box);
-    container_border_box.set(s_axis, s_border_box);
+    container_border_box.set(grid_axis, grid_axis_border_box);
+    container_border_box.set(stacking_axis, stacking_axis_border_box);
     if run_mode == RunMode::ComputeSize {
         return LayoutOutput::from_outer_size(container_border_box);
     }
-    let s_content_box = f32_max(0.0, s_border_box - axis_sum(content_box_inset, stacking_axis));
-    inner_node_size.set(s_axis, Some(s_content_box));
-    // The last item in each track may align into the space up to the content box end (spec §6.4)
+    let stacking_axis_content_box =
+        f32_max(0.0, stacking_axis_border_box - content_box_inset.grid_axis_sum(stacking_axis.as_abs_naive()));
+    inner_node_size.set(stacking_axis, Some(stacking_axis_content_box));
+    // The last item in each track may align into the space up to the content box end
+    // (https://drafts.csswg.org/css-grid-3/#stacking-self-alignment)
     for item_index in track_states.into_iter().filter_map(|track| track.last_item) {
         let lane = &mut lane_placements[item_index];
-        lane.alignment_space = f32_min(lane.alignment_space, s_content_box - (lane.position + lane.outer_size));
+        lane.alignment_space =
+            f32_min(lane.alignment_space, stacking_axis_content_box - (lane.position + lane.outer_size));
     }
-    // Content distribution moves the stacking range as a whole (spec §6.3)
-    let s_free_space = s_content_box - stacking_range_end;
-    let s_free_space =
-        if s_align_content.safety == AlignmentSafety::Safe { f32_max(0.0, s_free_space) } else { s_free_space };
-    let s_content_offset = match s_align_content.keyword {
+    // Content distribution moves the stacking range as a whole
+    // (https://drafts.csswg.org/css-grid-3/#stacking-content-alignment)
+    let stacking_free_space = stacking_axis_content_box - stacking_range_end;
+    let stacking_free_space = if stacking_axis_alignment.safety == AlignmentSafety::Safe {
+        f32_max(0.0, stacking_free_space)
+    } else {
+        stacking_free_space
+    };
+    let stacking_content_offset = match stacking_axis_alignment.keyword {
         AlignContentKeyword::Center | AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly => {
-            s_free_space / 2.0
+            stacking_free_space / 2.0
         }
-        AlignContentKeyword::End | AlignContentKeyword::FlexEnd => s_free_space,
+        AlignContentKeyword::End | AlignContentKeyword::FlexEnd => stacking_free_space,
         AlignContentKeyword::Normal
         | AlignContentKeyword::Start
         | AlignContentKeyword::FlexStart
@@ -1130,40 +1143,40 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         | AlignContentKeyword::SpaceBetween => 0.0,
     };
 
-    // 9. Align the grid-axis tracks and position the items
+    // 8. Align the grid-axis tracks and position the items
     let inline_size_without_scrollbar = f32_max(container_border_box.width - padding_border_size.width, 0.0);
     let inline_scrollbar_gutter_for_alignment = f32_min(scrollbar_gutter.x, inline_size_without_scrollbar);
     match grid_axis {
-        AbsoluteAxis::Horizontal => align_tracks(
-            g_content_box,
+        AbstractAxis::Inline => align_tracks(
+            grid_axis_content_box,
             Line {
                 start: padding.left + if direction.is_rtl() { inline_scrollbar_gutter_for_alignment } else { 0.0 },
                 end: padding.right + if direction.is_rtl() { 0.0 } else { inline_scrollbar_gutter_for_alignment },
             },
             Line { start: border.left, end: border.right },
-            &mut g_tracks,
-            g_align_content,
+            &mut grid_axis_tracks,
+            grid_axis_alignment,
             direction.is_rtl(),
         ),
-        AbsoluteAxis::Vertical => align_tracks(
-            g_content_box,
+        AbstractAxis::Block => align_tracks(
+            grid_axis_content_box,
             Line { start: padding.top, end: padding.bottom },
             Line { start: border.top, end: border.bottom },
-            &mut g_tracks,
-            g_align_content,
+            &mut grid_axis_tracks,
+            grid_axis_alignment,
             false,
         ),
     }
     // Items stack from the content box's start edge; a horizontal stacking axis follows the container's direction.
     // In RTL, Taffy places the vertical scrollbar gutter on the physical left, so the physical right content
     // edge is `width - border.right - padding.right`.
-    let stacking_reversed = stacking_axis == AbsoluteAxis::Horizontal && direction.is_rtl();
+    let stacking_reversed = stacking_axis == AbstractAxis::Inline && direction.is_rtl();
     let stacking_origin = match stacking_axis {
-        AbsoluteAxis::Vertical => border.top + padding.top + s_content_offset,
-        AbsoluteAxis::Horizontal if stacking_reversed => {
-            container_border_box.width - border.right - padding.right - s_content_offset
+        AbstractAxis::Block => border.top + padding.top + stacking_content_offset,
+        AbstractAxis::Inline if stacking_reversed => {
+            container_border_box.width - border.right - padding.right - stacking_content_offset
         }
-        AbsoluteAxis::Horizontal => border.left + padding.left + s_content_offset,
+        AbstractAxis::Inline => border.left + padding.left + stacking_content_offset,
     };
 
     let padding_box_inset = border
@@ -1185,39 +1198,47 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     let mut item_overflow_rect = Rect::ZERO;
     let mut oof_candidates = OofCandidates::new();
     let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items };
-    // `normal` self-alignment behaves as `start` in the stacking axis (spec §6.4), not as `stretch`
+    // `normal` self-alignment behaves as `start` in the stacking axis
+    // (https://drafts.csswg.org/css-grid-3/#stacking-self-alignment), not as `stretch`
     let normal_as_start = InBothAbsAxis {
-        horizontal: stacking_axis == AbsoluteAxis::Horizontal,
-        vertical: stacking_axis == AbsoluteAxis::Vertical,
+        horizontal: stacking_axis == AbstractAxis::Inline,
+        vertical: stacking_axis == AbstractAxis::Block,
     };
     for (order, &index) in document_order.iter().enumerate() {
         let item = &mut items[index];
         let lane = &lane_placements[index];
         let start_index = 2 * lane.start_track;
         let end_index = 2 * (lane.start_track + lane.span);
-        let g_area = if grid_axis == AbsoluteAxis::Horizontal && direction.is_rtl() {
-            Line { start: g_tracks[end_index - 1].offset, end: g_tracks[start_index].offset }
+        let grid_axis_area = if grid_axis == AbstractAxis::Inline && direction.is_rtl() {
+            Line { start: grid_axis_tracks[end_index - 1].offset, end: grid_axis_tracks[start_index].offset }
         } else {
-            Line { start: g_tracks[start_index + 1].offset, end: g_tracks[end_index].offset }
+            Line { start: grid_axis_tracks[start_index + 1].offset, end: grid_axis_tracks[end_index].offset }
         };
-        // The stacking-axis alignment container is the item's margin box plus the free space after it (spec §6.4)
-        let s_extent = lane.outer_size + f32_max(0.0, lane.alignment_space);
-        let s_area = if stacking_reversed {
-            Line { start: stacking_origin - lane.position - s_extent, end: stacking_origin - lane.position }
+        // The stacking-axis alignment container is the item's margin box plus the free space after it
+        // (https://drafts.csswg.org/css-grid-3/#stacking-self-alignment)
+        let stacking_extent = lane.outer_size + f32_max(0.0, lane.alignment_space);
+        let stacking_axis_area = if stacking_reversed {
+            Line { start: stacking_origin - lane.position - stacking_extent, end: stacking_origin - lane.position }
         } else {
-            Line { start: stacking_origin + lane.position, end: stacking_origin + lane.position + s_extent }
+            Line { start: stacking_origin + lane.position, end: stacking_origin + lane.position + stacking_extent }
         };
         // The item's containing block is its grid area in the grid axis and the container's content box in the stacking axis
         let mut containing_block_size = Size::ZERO;
-        containing_block_size.set(g_axis, g_area.end - g_area.start);
-        containing_block_size.set(s_axis, s_content_box);
+        containing_block_size.set(grid_axis, grid_axis_area.end - grid_axis_area.start);
+        containing_block_size.set(stacking_axis, stacking_axis_content_box);
         let grid_area = match grid_axis {
-            AbsoluteAxis::Horizontal => {
-                Rect { left: g_area.start, right: g_area.end, top: s_area.start, bottom: s_area.end }
-            }
-            AbsoluteAxis::Vertical => {
-                Rect { left: s_area.start, right: s_area.end, top: g_area.start, bottom: g_area.end }
-            }
+            AbstractAxis::Inline => Rect {
+                left: grid_axis_area.start,
+                right: grid_axis_area.end,
+                top: stacking_axis_area.start,
+                bottom: stacking_axis_area.end,
+            },
+            AbstractAxis::Block => Rect {
+                left: stacking_axis_area.start,
+                right: stacking_axis_area.end,
+                top: grid_axis_area.start,
+                bottom: grid_axis_area.end,
+            },
         };
         #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
         let (overflow_contribution, y_position, height, baseline) = align_and_position_item(
@@ -1247,35 +1268,39 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     }
     drop(lane_placements);
 
-    // 10. Build detailed grid lanes info and collect hidden / absolutely positioned children.
+    // 9. Build detailed grid lanes info and collect hidden and absolutely positioned children
     let (tracks, areas) = match grid_axis {
-        AbsoluteAxis::Horizontal => {
+        AbstractAxis::Inline => {
             let mut detailed_column_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Horizontal);
             let mut unused_row_line_names = GridLineNames::default();
             let areas = name_resolver
                 .populate_detailed_line_resolvers(&mut unused_row_line_names, &mut detailed_column_line_names);
             (
                 DetailedGridTracksInfo::from_grid_tracks_and_track_count(
-                    g_counts,
-                    g_tracks,
+                    grid_axis_counts,
+                    grid_axis_tracks,
                     detailed_column_line_names,
                 ),
                 areas,
             )
         }
-        AbsoluteAxis::Vertical => {
+        AbstractAxis::Block => {
             let mut detailed_row_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Vertical);
             let mut unused_column_line_names = GridLineNames::default();
             let areas = name_resolver
                 .populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut unused_column_line_names);
             (
-                DetailedGridTracksInfo::from_grid_tracks_and_track_count(g_counts, g_tracks, detailed_row_line_names),
+                DetailedGridTracksInfo::from_grid_tracks_and_track_count(
+                    grid_axis_counts,
+                    grid_axis_tracks,
+                    detailed_row_line_names,
+                ),
                 areas,
             )
         }
     };
     let detailed_grid_lanes_info = DetailedGridLanesInfo {
-        grid_axis,
+        grid_axis: grid_axis.as_abs_naive(),
         tracks,
         items: document_order
             .iter()
