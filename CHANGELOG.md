@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Flexbox: an auto-sized flex container's main size now clamps its items by their max size, so a column is no longer as tall as a max-height-clamped item's unclamped content (#1424).
 - Flexbox: return the same container size when measuring as when performing full layout, including known cross sizes subject to constraints and fractional main sizes.
 - Leaf layout: return the same aspect-ratio sizing in size-only and full layout, preserving independently definite dimensions.
 
