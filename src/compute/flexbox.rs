@@ -298,9 +298,12 @@ pub fn compute_flexbox_layout(
         _ => None,
     });
 
-    // The size of the container should be floored by the padding and border
+    // The size of the container should be floored by the padding and border. This applies to
+    // sizes handed down by the parent (known_dimensions) as well as to sizes taken from the
+    // container's own style: CSS floors the content box at zero, so the border box is never
+    // smaller than the padding plus border.
     let styled_based_known_dimensions =
-        known_dimensions.or(min_max_definite_size.or(clamped_style_size).maybe_max(padding_border_sum));
+        known_dimensions.or(min_max_definite_size.or(clamped_style_size)).maybe_max(padding_border_sum);
 
     // Skip layout when both dimensions are known, or when only the known width was requested.
     if run_mode == RunMode::ComputeSize

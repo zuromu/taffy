@@ -109,3 +109,32 @@ fn vertical_border_and_padding_percentage_values_use_available_space_correctly()
     assert_eq!(layout.size.width, 200.0);
     assert_eq!(layout.size.height, 200.0);
 }
+
+#[test]
+fn flex_item_stretched_below_its_padding_is_floored_at_padding_and_border() {
+    let mut taffy = new_test_tree();
+    let inner =
+        taffy.new_leaf(Style { size: Size { width: length(1.0), height: length(0.0) }, ..Default::default() }).unwrap();
+    let item = taffy
+        .new_with_children(
+            Style { flex_direction: FlexDirection::Column, padding: Rect::length(1.0), ..Default::default() },
+            &[inner],
+        )
+        .unwrap();
+    // A row whose content box is 0 tall stretches its item to 0.
+    let row = taffy
+        .new_with_children(
+            Style {
+                size: Size { width: auto(), height: length(2.0) },
+                padding: Rect::length(1.0),
+                ..Default::default()
+            },
+            &[item],
+        )
+        .unwrap();
+
+    taffy.compute_layout(row, Size::MAX_CONTENT).unwrap();
+
+    // The item's border box cannot be smaller than its padding: 1 + 1 = 2.
+    assert_eq!(taffy.layout(item).unwrap().size.height, 2.0);
+}
