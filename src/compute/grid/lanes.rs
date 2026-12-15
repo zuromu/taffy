@@ -84,16 +84,18 @@ struct ItemGroup {
     content_minimum: Option<ContentMinimum>,
 }
 
-/// A content-based automatic minimum before the fixed-track limit clamp, with the margin and the
-/// padding + border (the clamp's floor) that go with it
+/// Aggregated content-based automatic minimum for a span group before the fixed-track limit clamp.
+///
+/// For any individual item with content-based minimum `c`, margin `m`, and padding+border `pb`, the
+/// clamped outer minimum for a fixed-track limit `L` is `min(c + m, max(L, min(c, pb) + m))`. Because
+/// `min(c, pb) + m <= c + m` always holds, the maximum of this clamped expression across all items in
+/// the group equals `min(max(c + m), max(L, max(min(c, pb) + m)))` for every `L`.
 #[derive(Copy, Clone)]
 struct ContentMinimum {
-    /// Content-based minimum contribution
-    contribution: f32,
-    /// Grid-axis margin sum
-    margin: f32,
-    /// Grid-axis padding + border sum
-    padding_border: f32,
+    /// Largest outer content-based minimum (`content_minimum + margin`)
+    outer_contribution: f32,
+    /// Largest effective clamp floor (`min(content_minimum, padding_border) + margin`)
+    outer_floor: f32,
 }
 
 /// Group the auto-placed items by span and measure their grid-axis contributions (spec §3.4.2 steps 1 and 2).
@@ -105,17 +107,16 @@ fn collect_item_groups(
     inner_node_size: Size<Option<f32>>,
 ) -> Vec<ItemGroup> {
     let mut groups: Vec<ItemGroup> = Vec::new();
+    // Contributions are measured under min-/max-content in the grid axis, as in the shared track sizing, and at
+    // the stacking-axis content-box size when it is definite, as the definitely placed items are
+    let grid_area_size = inner_node_size.with(g_axis, None);
     for item in items.iter_mut() {
         let span = item.span(g_axis);
-        let margin = item.margins_axis_sums_with_baseline_shims(None, tree).get(g_axis);
-        // Contributions are measured under min-/max-content in the grid axis, as in the shared track sizing, and at
-        // the stacking-axis content-box size when it is definite, as the definitely placed items are
-        let available_space = inner_node_size.with(g_axis, None);
-        let grid_area_size = Size::NONE.with(g_axis.other(), inner_node_size.get(g_axis.other()));
-        let min_content = item.min_content_contribution_cached(g_axis, tree, grid_area_size, available_space);
-        let max_content = item.max_content_contribution_cached(g_axis, tree, grid_area_size, available_space);
-        let padding_border = item.padding_border_size(tree, Size::NONE);
-        let explicit_minimum = item.explicit_minimum_contribution(tree, g_axis, Size::NONE, padding_border);
+        let margin = item.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree).get(g_axis);
+        let min_content = item.min_content_contribution_cached(g_axis, tree, grid_area_size, grid_area_size);
+        let max_content = item.max_content_contribution_cached(g_axis, tree, grid_area_size, grid_area_size);
+        let padding_border = item.padding_border_size(tree, grid_area_size);
+        let explicit_minimum = item.explicit_minimum_contribution(tree, g_axis, grid_area_size, padding_border);
         let content_minimum = if explicit_minimum.is_some() {
             None
         } else {
@@ -127,7 +128,10 @@ fn collect_item_groups(
                 let max_size = item.max_size.get(g_axis).maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis));
                 content_minimum = content_minimum.maybe_min(size).maybe_min(max_size);
             }
-            Some(ContentMinimum { contribution: content_minimum, margin, padding_border: padding_border.get(g_axis) })
+            Some(ContentMinimum {
+                outer_contribution: content_minimum + margin,
+                outer_floor: f32_min(content_minimum, padding_border.get(g_axis)) + margin,
+            })
         };
 
         let group = match groups.iter_mut().position(|group| group.span == span) {
@@ -152,9 +156,8 @@ fn collect_item_groups(
         if let Some(content_minimum) = content_minimum {
             group.content_minimum = Some(match group.content_minimum {
                 Some(largest) => ContentMinimum {
-                    contribution: f32_max(largest.contribution, content_minimum.contribution),
-                    margin: f32_max(largest.margin, content_minimum.margin),
-                    padding_border: f32_max(largest.padding_border, content_minimum.padding_border),
+                    outer_contribution: f32_max(largest.outer_contribution, content_minimum.outer_contribution),
+                    outer_floor: f32_max(largest.outer_floor, content_minimum.outer_floor),
                 },
                 None => content_minimum,
             });
@@ -164,12 +167,45 @@ fn collect_item_groups(
 }
 
 impl ItemGroup {
+    /// Resolve the group's automatic minimum contribution for a virtual item spanning `item`'s tracks
+    /// under the current `inner_node_size` (css-grid-1 §6.6).
+    fn resolve_minimum(
+        &self,
+        tree: &impl LayoutGridContainer,
+        item: &mut GridItem,
+        g_axis: AbstractAxis,
+        g_tracks: &[GridTrack],
+        inner_node_size: Size<Option<f32>>,
+    ) -> f32 {
+        let spanned_tracks = &g_tracks[item.track_range_excluding_lines(g_axis)];
+        let spans_auto_min_track = spanned_tracks
+            .iter()
+            .any(|track| track.min_track_sizing_function.behaves_as_auto(inner_node_size.get(g_axis)));
+        let use_content_based_minimum = spans_auto_min_track
+            && (spanned_tracks.len() == 1
+                || !spanned_tracks.iter().any(|track| track.max_track_sizing_function.is_fr()));
+        match self.content_minimum {
+            Some(ContentMinimum { outer_contribution, outer_floor }) if use_content_based_minimum => {
+                let limit =
+                    item.spanned_fixed_track_limit(g_axis, g_tracks, inner_node_size.get(g_axis), &|val, basis| {
+                        tree.resolve_calc_value(val, basis)
+                    });
+                let clamped = match limit {
+                    Some(limit) => f32_min(outer_contribution, f32_max(limit, outer_floor)),
+                    None => outer_contribution,
+                };
+                f32_max(self.explicit_minimum, clamped)
+            }
+            _ => self.explicit_minimum,
+        }
+    }
+
     /// Synthesize the group's virtual item for the grid-axis tracks `g_lines` (spec §3.4.2 step 3). The item has
     /// no styles of its own: the contribution caches are pre-filled, so track sizing never reaches the tree.
     #[allow(clippy::too_many_arguments)]
     fn virtual_item(
         &self,
-        tree: &mut impl LayoutGridContainer,
+        tree: &impl LayoutGridContainer,
         grid_axis: AbsoluteAxis,
         g_axis: AbstractAxis,
         g_tracks: &[GridTrack],
@@ -219,30 +255,7 @@ impl ItemGroup {
             oof_candidates: OofCandidates::NONE,
         };
 
-        // The automatic minimum size depends on the spanned tracks (css-grid-1 §6.6), so it is resolved per copy:
-        // the content-based minimum applies if the item spans an auto-min track and, when spanning several
-        // tracks, no flexible track. It is clamped by the sum of fixed max track sizing functions, floored at the
-        // item's padding + border.
-        let spanned_tracks = &g_tracks[item.track_range_excluding_lines(g_axis)];
-        let spans_auto_min_track = spanned_tracks
-            .iter()
-            .any(|track| track.min_track_sizing_function.behaves_as_auto(inner_node_size.get(g_axis)));
-        let use_content_based_minimum = spans_auto_min_track
-            && (spanned_tracks.len() == 1
-                || !spanned_tracks.iter().any(|track| track.max_track_sizing_function.is_fr()));
-        let minimum = match self.content_minimum {
-            Some(ContentMinimum { contribution, margin, padding_border }) if use_content_based_minimum => {
-                let limit =
-                    item.spanned_fixed_track_limit(g_axis, g_tracks, inner_node_size.get(g_axis), &|val, basis| {
-                        tree.resolve_calc_value(val, basis)
-                    });
-                f32_max(
-                    self.explicit_minimum,
-                    contribution.maybe_min(limit.map(|limit| f32_max(limit, padding_border))) + margin,
-                )
-            }
-            _ => self.explicit_minimum,
-        };
+        let minimum = self.resolve_minimum(tree, &mut item, g_axis, g_tracks, inner_node_size);
         item.minimum_contribution_cache.set(g_axis, Some(minimum));
         item
     }
@@ -485,24 +498,27 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     // Auto-placed items are assumed to be placed at every possible start line for track sizing (spec §3.4).
     // Rather than copying every item, one virtual item per span group stands in for the group at each start
-    // line (§3.4.2). Virtual items only matter if some grid-axis track is intrinsically sized, which includes
-    // percentage tracks while the container's grid-axis size is indefinite (track sizing treats them as auto).
+    // line (§3.4.2). Virtual items matter if some grid-axis track is intrinsically sized, or while the
+    // container's grid-axis size is indefinite if any track uses percentages (treated as auto) or flex units
+    // (sized from item contributions in step 5 of track sizing).
     let s_lines = Line { start: s_counts.track_to_prev_oz_line(0), end: s_counts.track_to_prev_oz_line(1) };
-    let mut virtual_count = 0usize;
+    let mut virtual_groups: Vec<ItemGroup> = Vec::new();
+    let mut virtual_group_indexes: Vec<usize> = Vec::new();
     let g_size_indefinite = inner_node_size.get(g_axis).is_none();
-    if g_tracks
-        .iter()
-        .any(|track| track.has_intrinsic_sizing_function() || (g_size_indefinite && track.uses_percentage()))
+    if track_count > 0
+        && g_tracks.iter().any(|track| {
+            track.has_intrinsic_sizing_function()
+                || (g_size_indefinite && (track.uses_percentage() || track.is_flexible()))
+        })
     {
-        let groups = collect_item_groups(tree, &mut items[definite_count..], g_axis, inner_node_size);
-        for group in groups.iter() {
-            let span = (group.span as usize).clamp(1, track_count.max(1));
-            virtual_count += track_count.saturating_sub(span) + 1;
-        }
-        let mut virtual_items: Vec<GridItem> = Vec::with_capacity(virtual_count);
-        for group in groups.iter() {
-            let span = (group.span as usize).clamp(1, track_count.max(1));
+        virtual_groups = collect_item_groups(tree, &mut items[definite_count..], g_axis, inner_node_size);
+        let mut virtual_items: Vec<GridItem> = Vec::new();
+        for (group_index, group) in virtual_groups.iter().enumerate() {
+            let span = (group.span as usize).clamp(1, track_count);
             for start in 0..=track_count.saturating_sub(span) {
+                if !(start..start + span).all(|track| !g_tracks[2 * track + 1].is_collapsed) {
+                    continue;
+                }
                 let g_lines = Line {
                     start: g_counts.track_to_prev_oz_line(start as u16),
                     end: g_counts.track_to_prev_oz_line((start + span) as u16),
@@ -518,11 +534,12 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     s_lines,
                     inner_node_size,
                 ));
+                virtual_group_indexes.push(group_index);
             }
         }
         items.splice(definite_count..definite_count, virtual_items);
     }
-    let sizing_count = definite_count + virtual_count;
+    let sizing_count = definite_count + virtual_group_indexes.len();
 
     resolve_item_track_indexes(&mut items, col_counts, row_counts);
     match grid_axis {
@@ -562,7 +579,6 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         s_track_size_estimate,
         false,
     );
-    items.drain(definite_count..sizing_count);
     let g_track_sum = g_tracks.iter().map(|track| track.base_size).sum::<f32>();
 
     // The container's grid-axis size is now final
@@ -584,6 +600,11 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             item.max_content_contribution_cache.set(g_axis, None);
             item.minimum_contribution_cache.set(g_axis, None);
         }
+        for (item, &group_index) in items[definite_count..sizing_count].iter_mut().zip(virtual_group_indexes.iter()) {
+            item.grid_area_size_cache = None;
+            let minimum = virtual_groups[group_index].resolve_minimum(tree, item, g_axis, &g_tracks, inner_node_size);
+            item.minimum_contribution_cache.set(g_axis, Some(minimum));
+        }
         track_sizing_algorithm(
             tree,
             g_axis,
@@ -600,6 +621,9 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             false,
         );
     }
+    items.drain(definite_count..sizing_count);
+    drop(virtual_groups);
+    drop(virtual_group_indexes);
 
     let only_grid_axis_requested = matches!(
         (inputs.axis, grid_axis),
