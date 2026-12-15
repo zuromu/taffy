@@ -4,7 +4,7 @@
 //! "stacking axis") by placing each one into the shortest run of tracks it can span.
 //! Shares the explicit-grid, track-sizing and item-positioning machinery of [`super::compute_grid_layout`].
 //!
-//! Current limitations: no stacking-axis baselines (§6.5) and no detailed layout info.
+//! Current limitations: no stacking-axis baselines (§6.5).
 use super::alignment::{align_and_position_item, align_tracks};
 use super::explicit_grid::{AutoRepeatStrategy, compute_explicit_grid_size_in_axis, initialize_grid_tracks};
 use super::placement::ItemPlacement;
@@ -13,8 +13,8 @@ use super::track_sizing::{
 };
 use super::types::{GridItem, GridTrack, NamedLineResolver, OriginZeroLine, TrackCounts};
 use super::{
-    DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, GridContainerConstants, MAX_GRID_TRACKS,
-    compute_container_constants, resolve_static_position_grid_area,
+    DetailedGridInfo, DetailedGridItemsInfo, DetailedGridTracksInfo, GridContainerConstants, GridLineNames,
+    MAX_GRID_TRACKS, compute_container_constants,
 };
 #[cfg(feature = "content_size")]
 use crate::compute::common::scrollable_overflow::{ScrollableOverflowContainer, finalize_scrollable_overflow};
@@ -978,20 +978,6 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     }
     let s_content_box = f32_max(0.0, s_border_box - axis_sum(content_box_inset, stacking_axis));
     inner_node_size.set(s_axis, Some(s_content_box));
-    // Absolutely positioned children see a single stacking-axis track spanning the padding box (spec §8), so
-    // stacking-axis grid lines resolve to the padding box edges. Track offsets are physical, as in `align_tracks`.
-    let (s_padding_start, s_padding_end) = match stacking_axis {
-        AbsoluteAxis::Horizontal => (
-            border.left + if direction.is_rtl() { scrollbar_gutter.x } else { 0.0 },
-            container_border_box.width - border.right - if direction.is_rtl() { 0.0 } else { scrollbar_gutter.x },
-        ),
-        AbsoluteAxis::Vertical => (border.top, container_border_box.height - border.bottom - scrollbar_gutter.y),
-    };
-    let s_reversed = stacking_axis == AbsoluteAxis::Horizontal && direction.is_rtl();
-    s_tracks[0].offset = if s_reversed { s_padding_end } else { s_padding_start };
-    s_tracks[1].offset = s_padding_start;
-    s_tracks[1].base_size = s_padding_end - s_padding_start;
-    s_tracks[2].offset = if s_reversed { s_padding_start } else { s_padding_end };
     // The last item in each track may align into the space up to the content box end (spec §6.4)
     for item_index in track_states.into_iter().filter_map(|track| track.last_item) {
         let lane = &mut lane_placements[item_index];
@@ -1130,11 +1116,51 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     }
     drop(lane_placements);
 
-    // 10. Hidden and absolutely positioned children (same as grid layout)
-    let (rows, columns) = match grid_axis {
-        AbsoluteAxis::Horizontal => (&s_tracks, &g_tracks),
-        AbsoluteAxis::Vertical => (&g_tracks, &s_tracks),
+    // 10. Build detailed grid info and collect hidden / absolutely positioned children.
+    // The stacking axis has no tracks or lines (spec §8): represent it as trackless so
+    // `grid_template_rows`/`grid_template_columns` serialize `"none"` and every stacking-axis
+    // abspos placement (both inset-resolved and static-position) resolves to the full padding box.
+    let (rows, columns, areas) = match grid_axis {
+        AbsoluteAxis::Horizontal => {
+            let mut detailed_column_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Horizontal);
+            let mut unused_row_line_names = GridLineNames::default();
+            let areas = name_resolver
+                .populate_detailed_line_resolvers(&mut unused_row_line_names, &mut detailed_column_line_names);
+            (
+                DetailedGridTracksInfo::trackless(),
+                DetailedGridTracksInfo::from_grid_tracks_and_track_count(
+                    g_counts,
+                    g_tracks,
+                    detailed_column_line_names,
+                ),
+                areas,
+            )
+        }
+        AbsoluteAxis::Vertical => {
+            let mut detailed_row_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Vertical);
+            let mut unused_column_line_names = GridLineNames::default();
+            let areas = name_resolver
+                .populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut unused_column_line_names);
+            (
+                DetailedGridTracksInfo::from_grid_tracks_and_track_count(g_counts, g_tracks, detailed_row_line_names),
+                DetailedGridTracksInfo::trackless(),
+                areas,
+            )
+        }
     };
+    let detailed_grid_info = DetailedGridInfo {
+        rows,
+        columns,
+        items: document_order.iter().map(|&index| DetailedGridItemsInfo::from_grid_item(&items[index])).collect(),
+        areas,
+    };
+    let padding_box = Rect {
+        left: padding_box_inset.left,
+        right: container_border_box.width - padding_box_inset.right,
+        top: padding_box_inset.top,
+        bottom: container_border_box.height - padding_box_inset.bottom,
+    };
+
     let mut order = items.len() as u32;
     let mut in_flow_sources = document_order.iter().copied().peekable();
     (0..child_count).for_each(|index| {
@@ -1173,17 +1199,11 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 child_style.align_self().unwrap_or(align_items).resolve_self_relative(item_direction, direction, false);
 
             let area = if containing_block_claims.for_position(position) {
-                resolve_static_position_grid_area(
-                    &child_style,
-                    &name_resolver,
-                    row_counts,
-                    col_counts,
-                    rows,
-                    columns,
+                detailed_grid_info.resolve_absolute_grid_area(
+                    child_style.grid_row(),
+                    child_style.grid_column(),
                     direction,
-                    border,
-                    scrollbar_gutter,
-                    container_border_box,
+                    padding_box,
                 )
             } else {
                 Rect {
@@ -1222,31 +1242,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     // Store the detailed grid info before the out-of-flow positioning pass so that the pass can
     // resolve the grid areas of out-of-flow boxes whose containing block is this container
-    let mut detailed_column_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Horizontal);
-    let mut detailed_row_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Vertical);
-    let areas =
-        name_resolver.populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut detailed_column_line_names);
-    let (row_tracks, column_tracks) = match grid_axis {
-        AbsoluteAxis::Horizontal => (s_tracks, g_tracks),
-        AbsoluteAxis::Vertical => (g_tracks, s_tracks),
-    };
-    tree.set_detailed_grid_info(
-        node,
-        DetailedGridInfo {
-            rows: DetailedGridTracksInfo::from_grid_tracks_and_track_count(
-                row_counts,
-                row_tracks,
-                detailed_row_line_names,
-            ),
-            columns: DetailedGridTracksInfo::from_grid_tracks_and_track_count(
-                col_counts,
-                column_tracks,
-                detailed_column_line_names,
-            ),
-            items: items.iter().map(DetailedGridItemsInfo::from_grid_item).collect(),
-            areas,
-        },
-    );
+    tree.set_detailed_grid_info(node, detailed_grid_info);
 
     let absolute_position_area = container_border_box - padding_box_inset.sum_axes();
     let absolute_position_offset = Point { x: padding_box_inset.left, y: padding_box_inset.top };

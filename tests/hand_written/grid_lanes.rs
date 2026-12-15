@@ -1,5 +1,5 @@
 use taffy::prelude::*;
-use taffy::{Direction, Overflow, Point};
+use taffy::{DetailedLayoutInfo, Direction, GridPlacement, GridTemplateArea, GridTemplateAreas, Overflow, Point};
 
 /// `repeat(auto-fit, ...)` collapses empty tracks per CSS Grid 3 §2.5.1 and skips collapsed tracks during placement.
 #[test]
@@ -553,4 +553,195 @@ fn dense_open_end_skipped_space_preserves_item_above_alignment_space() {
     assert_eq!(tree.layout(t3_top).unwrap().location, Point { x: 100.0, y: 0.0 });
     // `t3_backfill` (h=20) placed at y=10..30 aligns to the end of 10..40 -> y=20..40.
     assert_eq!(tree.layout(t3_backfill).unwrap().location, Point { x: 100.0, y: 20.0 });
+}
+
+/// Stacking-axis placements on abspos children (including lines >= 2, identical lines, named
+/// areas, and static-position items) must resolve to the full padding box rather than collapsing
+/// against a synthetic 1-track stacking axis.
+#[test]
+fn abspos_stacking_axis_lines_resolve_to_full_padding_box() {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let in_flow =
+        tree.new_leaf(Style { size: Size { width: auto(), height: length(30.0) }, ..Style::DEFAULT }).unwrap();
+    let abs_inset = Rect { left: length(0.0), right: length(0.0), top: length(0.0), bottom: length(0.0) };
+    let r23 = tree
+        .new_leaf(Style {
+            position: Position::Absolute,
+            inset: abs_inset,
+            grid_row: Line { start: line(2), end: line(3) },
+            grid_column: Line { start: line(1), end: line(2) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let r2 = tree
+        .new_leaf(Style {
+            position: Position::Absolute,
+            inset: abs_inset,
+            grid_row: Line { start: line(2), end: auto() },
+            grid_column: Line { start: line(2), end: line(3) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let r11 = tree
+        .new_leaf(Style {
+            position: Position::Absolute,
+            inset: abs_inset,
+            grid_row: Line { start: line(1), end: line(1) },
+            grid_column: Line { start: line(1), end: line(2) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let area_b = tree
+        .new_leaf(Style {
+            position: Position::Absolute,
+            inset: abs_inset,
+            grid_row: Line {
+                start: GridPlacement::NamedLine("b".into(), 0),
+                end: GridPlacement::NamedLine("b".into(), 0),
+            },
+            grid_column: Line {
+                start: GridPlacement::NamedLine("b".into(), 0),
+                end: GridPlacement::NamedLine("b".into(), 0),
+            },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let static_r2 = tree
+        .new_leaf(Style {
+            position: Position::Absolute,
+            grid_row: Line { start: line(2), end: auto() },
+            grid_column: Line { start: line(2), end: line(3) },
+            size: Size { width: length(20.0), height: length(20.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                position: Position::Relative,
+                size: Size { width: length(110.0), height: length(200.0) },
+                padding: Rect { left: length(10.0), right: length(10.0), top: length(10.0), bottom: length(10.0) },
+                border: Rect { left: length(5.0), right: length(5.0), top: length(5.0), bottom: length(5.0) },
+                grid_template_columns: vec![length(40.0), length(40.0)],
+                grid_template_areas: Some(GridTemplateAreas {
+                    areas: vec![
+                        GridTemplateArea { name: "a".into(), row_start: 1, row_end: 2, column_start: 1, column_end: 2 },
+                        GridTemplateArea { name: "b".into(), row_start: 1, row_end: 2, column_start: 2, column_end: 3 },
+                        GridTemplateArea { name: "c".into(), row_start: 2, row_end: 3, column_start: 1, column_end: 2 },
+                        GridTemplateArea { name: "d".into(), row_start: 2, row_end: 3, column_start: 2, column_end: 3 },
+                    ],
+                    row_count: 2,
+                    column_count: 2,
+                }),
+                ..Style::DEFAULT
+            },
+            &[in_flow, r23, r2, r11, area_b, static_r2],
+        )
+        .unwrap();
+    tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    assert_eq!(tree.layout(r23).unwrap().location, Point { x: 15.0, y: 5.0 });
+    assert_eq!(tree.layout(r23).unwrap().size, Size { width: 40.0, height: 190.0 });
+    assert_eq!(tree.layout(r2).unwrap().location, Point { x: 55.0, y: 5.0 });
+    assert_eq!(tree.layout(r2).unwrap().size, Size { width: 40.0, height: 190.0 });
+    assert_eq!(tree.layout(r11).unwrap().location, Point { x: 15.0, y: 5.0 });
+    assert_eq!(tree.layout(r11).unwrap().size, Size { width: 40.0, height: 190.0 });
+    assert_eq!(tree.layout(area_b).unwrap().location, Point { x: 55.0, y: 5.0 });
+    assert_eq!(tree.layout(area_b).unwrap().size, Size { width: 40.0, height: 190.0 });
+    assert_eq!(tree.layout(static_r2).unwrap().location, Point { x: 55.0, y: 5.0 });
+    assert_eq!(tree.layout(static_r2).unwrap().size, Size { width: 20.0, height: 20.0 });
+}
+
+/// `DetailedGridInfo` must represent the stacking axis as trackless (`"none"` in `getComputedStyle`)
+/// in both column and row directions, and `item_grid_area` must not panic.
+#[test]
+fn detailed_grid_info_stacking_axis_is_trackless() {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let item =
+        tree.new_leaf(Style { size: Size { width: length(20.0), height: length(30.0) }, ..Style::DEFAULT }).unwrap();
+    let col_root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                size: Size { width: length(100.0), height: length(200.0) },
+                grid_template_columns: vec![length(40.0), length(40.0)],
+                ..Style::DEFAULT
+            },
+            &[item],
+        )
+        .unwrap();
+    tree.compute_layout(col_root, Size::MAX_CONTENT).unwrap();
+    match tree.detailed_layout_info(col_root) {
+        DetailedLayoutInfo::Grid(info) => {
+            assert_eq!(info.grid_template_columns(1.0), "40px 40px");
+            assert_eq!(info.grid_template_rows(1.0), "none");
+            assert!(info.rows.positions.is_empty());
+            assert_eq!(info.rows.empty_axis_line, None);
+            assert_eq!(info.item_grid_area(0), None);
+        }
+        other => panic!("expected DetailedLayoutInfo::Grid, got {other:?}"),
+    }
+
+    let row_item =
+        tree.new_leaf(Style { size: Size { width: length(30.0), height: length(20.0) }, ..Style::DEFAULT }).unwrap();
+    let row_root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                grid_lanes_direction: GridLanesDirection::Row,
+                size: Size { width: length(200.0), height: length(100.0) },
+                grid_template_rows: vec![length(40.0), length(40.0)],
+                ..Style::DEFAULT
+            },
+            &[row_item],
+        )
+        .unwrap();
+    tree.compute_layout(row_root, Size::MAX_CONTENT).unwrap();
+    match tree.detailed_layout_info(row_root) {
+        DetailedLayoutInfo::Grid(info) => {
+            assert_eq!(info.grid_template_rows(1.0), "40px 40px");
+            assert_eq!(info.grid_template_columns(1.0), "none");
+            assert!(info.columns.positions.is_empty());
+            assert_eq!(info.columns.empty_axis_line, None);
+            assert_eq!(info.item_grid_area(0), None);
+        }
+        other => panic!("expected DetailedLayoutInfo::Grid, got {other:?}"),
+    }
+}
+
+/// `DetailedGridInfo::items` must be recorded in document order, not definite-first internal order.
+#[test]
+fn detailed_grid_info_items_preserve_document_order() {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    // Auto item appears first in document order and lands in column 1 (lines 1..2).
+    let auto_item =
+        tree.new_leaf(Style { size: Size { width: auto(), height: length(20.0) }, ..Style::DEFAULT }).unwrap();
+    // Definite item appears second in document order and is pinned to column 2 (lines 2..3).
+    let definite_item = tree
+        .new_leaf(Style {
+            grid_column: Line { start: line(2), end: line(3) },
+            size: Size { width: auto(), height: length(20.0) },
+            ..Style::DEFAULT
+        })
+        .unwrap();
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::GridLanes,
+                size: Size { width: length(100.0), height: auto() },
+                grid_template_columns: vec![length(50.0), length(50.0)],
+                ..Style::DEFAULT
+            },
+            &[auto_item, definite_item],
+        )
+        .unwrap();
+    tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+    match tree.detailed_layout_info(root) {
+        DetailedLayoutInfo::Grid(info) => {
+            assert_eq!(info.items.len(), 2);
+            assert_eq!((info.items[0].column_start, info.items[0].column_end), (1, 2));
+            assert_eq!((info.items[1].column_start, info.items[1].column_end), (2, 3));
+        }
+        other => panic!("expected DetailedLayoutInfo::Grid, got {other:?}"),
+    }
 }
