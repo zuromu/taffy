@@ -251,4 +251,94 @@ mod caching {
         assert_eq!(taffy.layout(leaf).unwrap().size.width, 300.0);
         assert_eq!(taffy.get_node_context_mut(leaf).unwrap().count, 1);
     }
+
+    /// An absolutely positioned box whose `max-height` is a percentage of its containing block.
+    /// The measurement resolves the percentage against the containing block's height, so it must
+    /// not be reused after only that height changes (the box itself and its contents are untouched).
+    #[test]
+    fn percent_max_height_is_not_served_from_a_measurement_for_another_parent_height() {
+        fn absolute_height(warm: bool) -> f32 {
+            let mut taffy = new_test_tree();
+            let content = taffy
+                .new_leaf(Style {
+                    size: Size { width: length(80.0), height: length(150.0) },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            let absolute = taffy
+                .new_with_children(
+                    Style {
+                        position: Position::Absolute,
+                        flex_direction: FlexDirection::Column,
+                        size: Size { width: length(80.0), height: Dimension::max_content() },
+                        max_size: Size { width: auto(), height: percent(0.5) },
+                        ..Default::default()
+                    },
+                    &[content],
+                )
+                .unwrap();
+            let containing_block = |height: f32| Style {
+                display: Display::Flex,
+                size: Size { width: length(300.0), height: length(height) },
+                ..Default::default()
+            };
+            let root =
+                taffy.new_with_children(containing_block(if warm { 100.0 } else { 200.0 }), &[absolute]).unwrap();
+            taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            if warm {
+                taffy.set_style(root, containing_block(200.0)).unwrap();
+                taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            }
+            taffy.layout(absolute).unwrap().size.height
+        }
+
+        let cold = absolute_height(false);
+        assert_eq!(cold, 100.0);
+        assert_eq!(absolute_height(true), cold);
+    }
+
+    /// A grid item whose `min-height` is a percentage of its grid area. The grid measures the
+    /// item to size its row, so a measurement made for the old row height must not answer after
+    /// the row shrinks.
+    #[test]
+    #[cfg(feature = "grid")]
+    fn percent_min_height_is_not_served_from_a_measurement_for_another_parent_height() {
+        fn grid_item_height(warm: bool) -> f32 {
+            let mut taffy = new_test_tree();
+            let content = taffy
+                .new_leaf(Style { size: Size { width: length(80.0), height: length(30.0) }, ..Default::default() })
+                .unwrap();
+            let item = taffy
+                .new_with_children(
+                    Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        align_self: Some(AlignSelf::START),
+                        size: Size { width: length(80.0), height: Dimension::max_content() },
+                        min_size: Size { width: auto(), height: percent(0.5) },
+                        ..Default::default()
+                    },
+                    &[content],
+                )
+                .unwrap();
+            let grid = |row: f32| Style {
+                display: Display::Grid,
+                grid_template_columns: vec![length(300.0)],
+                grid_template_rows: vec![length(row)],
+                ..Default::default()
+            };
+            let root = taffy.new_with_children(grid(if warm { 200.0 } else { 100.0 }), &[item]).unwrap();
+            taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            if warm {
+                taffy.set_style(root, grid(100.0)).unwrap();
+                taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            }
+            taffy.layout(item).unwrap().size.height
+        }
+
+        let cold = grid_item_height(false);
+        assert_eq!(cold, 50.0);
+        assert_eq!(grid_item_height(true), cold);
+    }
 }

@@ -20,6 +20,7 @@ Initial support for CSS Grid Level 3 [Grid Lanes](https://drafts.csswg.org/css-g
 
 - Flexbox: return the same container size when measuring as when performing full layout, including known cross sizes subject to constraints and fractional main sizes.
 - Leaf layout: return the same aspect-ratio sizing in size-only and full layout, preserving independently definite dimensions.
+- Caching: don't reuse a size measurement that resolved a percentage height against a different parent height (#1499).
 
 ## 0.16.1
 
