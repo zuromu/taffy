@@ -933,25 +933,45 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         return output;
     }
 
-    // Determine the grid container baseline(s) (currently we only compute the first baseline)
-    // Layout containment suppresses the box's baseline for baseline-alignment purposes
-    let grid_container_baseline: Option<f32> = if contain.suppresses_baseline() {
-        None
+    // Determine the grid container baselines
+    // Layout containment suppresses the box's baselines for baseline-alignment purposes
+    let grid_container_baselines: Baselines = if contain.suppresses_baseline() {
+        Baselines::NONE
     } else {
         // Get the row index of the first row containing items
         let first_row = items.iter().map(|item| item.row_indexes.start).min().unwrap();
+        // Get the row index of the last row containing items
+        let last_row = items.iter().map(|item| item.row_indexes.end).max().unwrap();
 
         // Check if any items in *this row* participate in baseline alignment
         // (items with an auto block-axis margin do not participate: https://www.w3.org/TR/css-align-3/#baseline-align-self)
-        let mut first_row_items = items.iter().filter(|item| item.row_indexes.start == first_row);
-        let first_item = first_row_items.next().unwrap();
-        let item = if first_item.participates_in_baseline_alignment() {
-            first_item
-        } else {
-            first_row_items.find(|item| item.participates_in_baseline_alignment()).unwrap_or(first_item)
+        let first_row_item = {
+            let mut first_row_items = items.iter().filter(|item| item.row_indexes.start == first_row);
+            let first_item = first_row_items.next().unwrap();
+            if first_item.participates_in_baseline_alignment() {
+                first_item
+            } else {
+                first_row_items.find(|item| item.participates_in_baseline_alignment()).unwrap_or(first_item)
+            }
         };
 
-        Some(item.y_position + item.baseline.unwrap_or(item.height))
+        // The last baseline mirrors the first baseline rules with the start and end edges swapped:
+        // it is taken from the last row containing items, preferring the last item that
+        // participates in baseline alignment.
+        let last_row_item = {
+            let mut last_row_items = items.iter().filter(|item| item.row_indexes.end == last_row).rev();
+            let last_item = last_row_items.next().unwrap();
+            if last_item.participates_in_baseline_alignment() {
+                last_item
+            } else {
+                last_row_items.find(|item| item.participates_in_baseline_alignment()).unwrap_or(last_item)
+            }
+        };
+
+        Baselines {
+            first: Some(first_row_item.y_position + first_row_item.baseline.unwrap_or(first_row_item.height)),
+            last: Some(last_row_item.y_position + last_row_item.baseline.unwrap_or(last_row_item.height)),
+        }
     };
 
     // A scroll container's own padding at the end of the content is part of its scrollable
@@ -983,7 +1003,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let mut output = LayoutOutput::from_sizes_and_baselines(
         container_border_box,
         scrollable_overflow_rect,
-        Baselines::from_first(grid_container_baseline),
+        grid_container_baselines,
     );
     output.oof_candidates = oof_candidates;
     output.oof_positioning_area = oof_positioning_area;
@@ -1447,5 +1467,107 @@ impl DetailedGridItemsInfo {
             column_start: to_one_indexed_grid_line(grid_item.column_indexes.start),
             column_end: to_one_indexed_grid_line(grid_item.column_indexes.end),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Style;
+    use crate::style::Display;
+    use crate::tree::{LayoutPartialTree, ScrollableOverflow, TraversePartialTree};
+
+    const CONTAINER: NodeId = NodeId::new(0);
+    const FIRST_ROW_ITEM: NodeId = NodeId::new(1);
+    const LAST_ROW_ITEM: NodeId = NodeId::new(2);
+
+    /// A grid container whose two items are laid out in two fixed-height rows.
+    struct GridTree<'a> {
+        style: &'a Style,
+        child_style: Style,
+        children: &'a [NodeId],
+    }
+
+    impl TraversePartialTree for GridTree<'_> {
+        type ChildIter<'a>
+            = core::iter::Copied<core::slice::Iter<'a, NodeId>>
+        where
+            Self: 'a;
+
+        fn child_ids(&self, node: NodeId) -> Self::ChildIter<'_> {
+            let children = if node == CONTAINER { self.children } else { &[] };
+            children.iter().copied()
+        }
+
+        fn child_count(&self, node: NodeId) -> usize {
+            self.child_ids(node).len()
+        }
+
+        fn get_child_id(&self, node: NodeId, index: usize) -> NodeId {
+            self.child_ids(node).nth(index).unwrap()
+        }
+    }
+
+    impl LayoutPartialTree for GridTree<'_> {
+        type CoreContainerStyle<'a>
+            = &'a Style
+        where
+            Self: 'a;
+        type CustomIdent = String;
+
+        fn get_core_container_style(&self, _node: NodeId) -> Self::CoreContainerStyle<'_> {
+            self.style
+        }
+
+        fn set_unrounded_layout(&mut self, _: NodeId, _: &Layout) {}
+
+        fn compute_child_layout(&mut self, node: NodeId, _inputs: LayoutInput) -> LayoutOutput {
+            // A 40px-tall item whose baseline sits 10px (first row) or 25px (last row) from its top
+            let baseline = if node == FIRST_ROW_ITEM { 10.0 } else { 25.0 };
+            LayoutOutput::from_sizes_and_baselines(
+                Size { width: 20.0, height: 40.0 },
+                ScrollableOverflow::ZERO,
+                Baselines::from_first(Some(baseline)),
+            )
+        }
+    }
+
+    impl LayoutGridContainer for GridTree<'_> {
+        type GridContainerStyle<'a>
+            = &'a Style
+        where
+            Self: 'a;
+        type GridItemStyle<'a>
+            = &'a Style
+        where
+            Self: 'a;
+
+        fn get_grid_container_style(&self, _node_id: NodeId) -> Self::GridContainerStyle<'_> {
+            self.style
+        }
+
+        fn get_grid_child_style(&self, _child_node_id: NodeId) -> Self::GridItemStyle<'_> {
+            &self.child_style
+        }
+    }
+
+    /// The grid container's last baseline comes from the item in the last occupied row,
+    /// mirroring how its first baseline comes from the first occupied row.
+    #[test]
+    fn grid_container_sets_both_first_and_last_baselines() {
+        let style = Style {
+            display: Display::Grid,
+            grid_template_rows: vec![length(50.0), length(50.0)],
+            grid_template_columns: vec![length(50.0)],
+            ..Default::default()
+        };
+        let children = &[FIRST_ROW_ITEM, LAST_ROW_ITEM];
+        let mut tree = GridTree { style: &style, child_style: Style::DEFAULT, children };
+
+        let inputs = LayoutInput { run_mode: RunMode::PerformLayout, axis: RequestedAxis::Both, ..LayoutInput::HIDDEN };
+        let output = compute_grid_layout(&mut tree, CONTAINER, inputs);
+
+        assert_eq!(output.baselines.first, Some(10.0));
+        assert_eq!(output.baselines.last, Some(75.0));
     }
 }
